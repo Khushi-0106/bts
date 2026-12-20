@@ -1,115 +1,122 @@
 // ============================================================================
-// Analytics.jsx — Fleet Condition Intelligence & Comparison
+// Analytics.jsx — Temperature Analytics & Statistical Summary
 // ============================================================================
 
-import React, { useMemo } from 'react'
-import {
-  ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid,
-  BarChart, Bar, Cell,
-} from 'recharts'
+import React, { useMemo, useState } from 'react'
 import { useAssetData } from '../context/DataContext.jsx'
-import SensorChart from '../components/SensorChart.jsx'
-import { computeHealth } from '../utils/healthScore.js'
-import { REFERENCE_HEALTH, ASSET_TYPES } from '../data/assetData.js'
+import TemperatureChart from '../components/TemperatureChart.jsx'
+import { isValidTemperature } from '../utils/tempAnomalyEngine.js'
 
-function HealthTrendChart() {
-  const { assetType, getHistory, health } = useAssetData()
-  const scoredParams = assetType.params.filter(p => p.weight > 0)
-
-  const data = useMemo(() => {
-    const seriesByParam = {}
-    scoredParams.forEach(p => { seriesByParam[p.key] = getHistory(p.key, '24H') })
-    const len = seriesByParam[scoredParams[0]?.key]?.length || 0
-    const points = []
-    for (let i = 0; i < len; i++) {
-      const reading = {}
-      scoredParams.forEach(p => { reading[p.key] = seriesByParam[p.key][i]?.value })
-      const h = computeHealth(assetType, reading)
-      points.push({ label: seriesByParam[scoredParams[0].key][i].label, value: h.score })
-    }
-    return points
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assetType])
-
-  return (
-    <div className="panel chart-card fade-in">
-      <div className="chart-header">
-        <div className="chart-title-group">
-          <span className="chart-title">Health Score Historical Evolution</span>
-          <span className="chart-latest mono">{health?.score}%</span>
-        </div>
-      </div>
-      <ResponsiveContainer width="100%" height={190}>
-        <AreaChart data={data} margin={{ top: 6, right: 10, left: -18, bottom: 0 }}>
-          <defs>
-            <linearGradient id="grad-health" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#2fd983" stopOpacity={0.35} />
-              <stop offset="100%" stopColor="#2fd983" stopOpacity={0} />
-            </linearGradient>
-          </defs>
-          <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
-          <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#565d6b' }} axisLine={false} tickLine={false} minTickGap={30} />
-          <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: '#565d6b' }} axisLine={false} tickLine={false} width={30} />
-          <Tooltip contentStyle={{ background: '#14171d', border: '1px solid rgba(255,255,255,0.18)', borderRadius: 8, fontSize: 12 }} />
-          <Area type="monotone" dataKey="value" stroke="#2fd983" strokeWidth={2} fill="url(#grad-health)" dot={false} />
-        </AreaChart>
-      </ResponsiveContainer>
-    </div>
-  )
-}
-
-function ComparisonChart() {
-  const { assets, assetId, health } = useAssetData()
-  const data = assets.map(a => ({
-    name: ASSET_TYPES[a.type].short,
-    id: a.id,
-    value: a.id === assetId && health ? health.score : REFERENCE_HEALTH[a.id],
-  }))
-
-  const colorFor = (v) => (v >= 80 ? '#2fd983' : v >= 55 ? '#f5a93f' : '#f1495b')
-
-  return (
-    <div className="panel panel-pad fade-in">
-      <div className="section-title">Fleet Machine Health Comparison</div>
-      <p className="section-sub">
-        Normalized condition scores across testbed and fleet assets. Physical testbed active on AST-IND-001.
-      </p>
-      <ResponsiveContainer width="100%" height={240}>
-        <BarChart data={data} margin={{ top: 10, right: 10, left: -18, bottom: 0 }}>
-          <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
-          <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#8b93a1' }} axisLine={false} tickLine={false} />
-          <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: '#565d6b' }} axisLine={false} tickLine={false} width={30} />
-          <Tooltip contentStyle={{ background: '#14171d', border: '1px solid rgba(255,255,255,0.18)', borderRadius: 8, fontSize: 12 }} />
-          <Bar dataKey="value" radius={[6, 6, 0, 0]}>
-            {data.map((d, i) => <Cell key={i} fill={colorFor(d.value)} />)}
-          </Bar>
-        </BarChart>
-      </ResponsiveContainer>
-    </div>
-  )
-}
+const RANGES = ['Live', '1H', '6H', '24H', '7D', 'ALL']
 
 export default function Analytics() {
-  const { reading } = useAssetData()
-  if (!reading) return null
+  const { history, anomalies, tempClassification, isSandbox } = useAssetData()
+  const [range, setRange] = useState('24H')
+
+  const scopedRecords = useMemo(() => {
+    const now = Date.now()
+    if (range === 'Live') return history.slice(-60)
+    if (range === '1H') return history.filter(r => new Date(r.timestamp).getTime() >= now - 3600 * 1000)
+    if (range === '6H') return history.filter(r => new Date(r.timestamp).getTime() >= now - 6 * 3600 * 1000)
+    if (range === '24H') return history.filter(r => new Date(r.timestamp).getTime() >= now - 24 * 3600 * 1000)
+    if (range === '7D') return history.filter(r => new Date(r.timestamp).getTime() >= now - 7 * 24 * 3600 * 1000)
+    return history
+  }, [history, range])
+
+  const stats = useMemo(() => {
+    const temps = scopedRecords.map(r => r.temperature).filter(isValidTemperature)
+    const warnCount = scopedRecords.filter(r => r.anomalyStatus === 'WARNING').length
+    const abnCount = scopedRecords.filter(r => r.anomalyStatus === 'ABNORMAL').length
+    const critCount = scopedRecords.filter(r => r.anomalyStatus === 'CRITICAL').length
+    return {
+      min: temps.length ? Math.min(...temps).toFixed(1) : '—',
+      max: temps.length ? Math.max(...temps).toFixed(1) : '—',
+      avg: temps.length ? (temps.reduce((a, b) => a + b, 0) / temps.length).toFixed(1) : '—',
+      total: scopedRecords.length,
+      abnormalReadings: warnCount + abnCount + critCount,
+      warnCount,
+      abnCount,
+      critCount,
+    }
+  }, [scopedRecords])
 
   return (
-    <div className="page-content">
-      <div style={{ marginBottom: 24 }}>
-        <h1 style={{ fontSize: 24, fontWeight: 800, margin: '0 0 4px' }}>Analytics &amp; Fleet Intelligence</h1>
-        <p style={{ color: 'var(--text-dim)', fontSize: 14, margin: 0 }}>
-          Longitudinal trend intelligence and cross-asset baseline comparison.
-        </p>
+    <div className="page-content fade-in">
+      <div className="section-header" style={{ marginBottom: 18 }}>
+        <div>
+          <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--navy)', margin: 0 }}>
+            Temperature Analytics
+          </h1>
+          <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '3px 0 0' }}>
+            {isSandbox
+              ? 'Statistical analysis of simulated Sandbox temperature data.'
+              : 'Historical envelope statistics and anomaly frequency from real DS18B20 telemetry.'}
+          </p>
+        </div>
+
+        <div className="range-pills">
+          {RANGES.map(r => (
+            <button key={r} className={range === r ? 'active' : ''} onClick={() => setRange(r)}>
+              {r}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="grid grid-2" style={{ marginBottom: 22 }}>
-        <HealthTrendChart />
-        <SensorChart paramKey="temperature" color="#f5a93f" />
-        <SensorChart paramKey="vibration" color="#7c8cff" />
-        <SensorChart paramKey="rpm" color="#2fd983" title="Rotation Speed" unitOverride="RPM" />
+      <div className="grid grid-4" style={{ marginBottom: 18 }}>
+        <div className="metric-tile">
+          <span className="label-xs">Minimum Temp</span>
+          <div className="metric-tile-val">{stats.min === '—' ? '—' : `${stats.min} °C`}</div>
+          <div className="metric-tile-foot">Window: {range}</div>
+        </div>
+        <div className="metric-tile">
+          <span className="label-xs">Average Temp</span>
+          <div className="metric-tile-val">{stats.avg === '—' ? '—' : `${stats.avg} °C`}</div>
+          <div className="metric-tile-foot">Baseline: {tempClassification.effectiveThresholds.baseline} °C</div>
+        </div>
+        <div className="metric-tile">
+          <span className="label-xs">Maximum Temp</span>
+          <div className="metric-tile-val" style={{ color: stats.max !== '—' && Number(stats.max) >= tempClassification.effectiveThresholds.critical ? 'var(--critical)' : 'var(--navy)' }}>
+            {stats.max === '—' ? '—' : `${stats.max} °C`}
+          </div>
+          <div className="metric-tile-foot">Critical limit: {tempClassification.effectiveThresholds.critical} °C</div>
+        </div>
+        <div className="metric-tile">
+          <span className="label-xs">Abnormal Readings</span>
+          <div className="metric-tile-val" style={{ color: stats.abnormalReadings > 0 ? 'var(--abnormal)' : 'var(--navy)' }}>
+            {stats.abnormalReadings}
+          </div>
+          <div className="metric-tile-foot">{anomalies.length} grouped incident(s)</div>
+        </div>
       </div>
 
-      <ComparisonChart />
+      <div className="card card-pad" style={{ marginBottom: 18 }}>
+        <TemperatureChart
+          records={scopedRecords}
+          thresholds={tempClassification.effectiveThresholds}
+          isSandbox={isSandbox}
+          height={340}
+          defaultRange={range === 'ALL' ? '7D' : range}
+        />
+      </div>
+
+      <div className="card card-pad">
+        <h3 className="section-title" style={{ marginBottom: 12 }}>Severity Breakdown ({range})</h3>
+        <div className="grid grid-3">
+          <div style={{ padding: '14px 16px', borderRadius: 8, background: 'var(--warning-soft)', border: '1px solid var(--warning-border)' }}>
+            <div className="label-xs" style={{ color: '#9E621A' }}>Warning Readings</div>
+            <div className="mono" style={{ fontSize: 26, fontWeight: 700, color: '#9E621A', marginTop: 4 }}>{stats.warnCount}</div>
+          </div>
+          <div style={{ padding: '14px 16px', borderRadius: 8, background: 'var(--abnormal-soft)', border: '1px solid var(--abnormal-border)' }}>
+            <div className="label-xs" style={{ color: 'var(--abnormal)' }}>Abnormal Readings</div>
+            <div className="mono" style={{ fontSize: 26, fontWeight: 700, color: 'var(--abnormal)', marginTop: 4 }}>{stats.abnCount}</div>
+          </div>
+          <div style={{ padding: '14px 16px', borderRadius: 8, background: 'var(--critical-soft)', border: '1px solid var(--critical-border)' }}>
+            <div className="label-xs" style={{ color: 'var(--critical)' }}>Critical Readings</div>
+            <div className="mono" style={{ fontSize: 26, fontWeight: 700, color: 'var(--critical)', marginTop: 4 }}>{stats.critCount}</div>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }

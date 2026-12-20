@@ -1,242 +1,206 @@
 // ============================================================================
-// Settings.jsx — Hardware Telemetry, Thresholds & ESP32 Configuration
+// Settings.jsx — Configurable Thresholds, Machine Identity & ESP32 Setup
 // ============================================================================
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useAssetData } from '../context/DataContext.jsx'
-import { REFRESH_INTERVAL_MS } from '../services/sensorService.js'
 
 export default function Settings() {
-  const {
-    asset,
-    assetType,
-    demoState,
-    setDemoState,
-    dataSource,
-    setDataSource,
-    esp32Endpoint,
-    setEsp32Endpoint,
-    clearAllHistory,
-  } = useAssetData()
+  const { settings, updateSettings, localIps, diagnostics } = useAssetData()
 
-  const [name, setName] = useState(asset.name)
-  const [copied, setCopied] = useState(false)
-  const [resetMessage, setResetMessage] = useState(false)
+  const [form, setForm] = useState(settings)
+  const [statusMsg, setStatusMsg] = useState(null)
+  const [errors, setErrors] = useState([])
+  const [saving, setSaving] = useState(false)
 
-  const arduinoSnippet = `// ==========================================================
-// MechSight ESP32 Firmware Snippet (HTTP Ingestion)
-// Sensors: DS18B20 (GPIO4), MPU6050 (I2C SDA:21/SCL:22), IR (GPIO18)
-// ==========================================================
-#include <WiFi.h>
-#include <HTTPClient.h>
-#include <ArduinoJson.h>
-#include <OneWire.h>
-#include <DallasTemperature.h>
-#include <Wire.h>
-#include <MPU6050.h>
+  useEffect(() => {
+    setForm(settings)
+  }, [settings])
 
-const char* ssid = "YOUR_WIFI_SSID";
-const char* password = "YOUR_WIFI_PASSWORD";
-const char* serverUrl = "http://YOUR_COMPUTER_IP:5173/api/sensors";
+  const handleSave = async (e) => {
+    e.preventDefault()
+    setStatusMsg(null)
+    setErrors([])
 
-OneWire oneWire(4);
-DallasTemperature tempSensor(&oneWire);
-MPU6050 mpu;
-volatile unsigned long pulseCount = 0;
+    const t = form.temperature
+    const localErrors = []
+    if (Number(t.warning) <= Number(t.baseline)) localErrors.push('Warning threshold must be higher than baseline temperature.')
+    if (Number(t.abnormal) <= Number(t.warning)) localErrors.push('Abnormal threshold must be higher than warning threshold.')
+    if (Number(t.critical) <= Number(t.abnormal)) localErrors.push('Critical threshold must be higher than abnormal threshold.')
+    if (localErrors.length > 0) {
+      setErrors(localErrors)
+      return
+    }
 
-void IRAM_ATTR countPulse() { pulseCount++; }
+    setSaving(true)
+    const res = await updateSettings({
+      ...form,
+      temperature: {
+        baseline: Number(t.baseline),
+        warning: Number(t.warning),
+        abnormal: Number(t.abnormal),
+        critical: Number(t.critical),
+        baselineDeviationWarn: Number(t.baselineDeviationWarn),
+        hysteresis: Number(t.hysteresis ?? 1.5),
+      },
+      monitoringIntervalSec: Number(form.monitoringIntervalSec || 1),
+      staleTimeoutSec: Number(form.staleTimeoutSec || 10),
+      dataRetentionDays: Number(form.dataRetentionDays || 30),
+    })
+    setSaving(false)
 
-void setup() {
-  Serial.begin(115200);
-  WiFi.begin(ssid, password);
-  tempSensor.begin();
-  Wire.begin();
-  mpu.initialize();
-  pinMode(18, INPUT_PULLUP);
-  attachInterrupt(18, countPulse, FALLING);
-}
-
-void loop() {
-  tempSensor.requestTemperatures();
-  float temperature = tempSensor.getTempCByIndex(0);
-  int16_t ax, ay, az;
-  mpu.getAcceleration(&ax, &ay, &az);
-  float vibration = sqrt(ax*ax + ay*ay + az*az) / 16384.0;
-  float rpm = (pulseCount * 60.0) / 2.0; // 2 slots disc
-  pulseCount = 0;
-
-  if (WiFi.status() == WL_CONNECTED) {
-    HTTPClient http;
-    http.begin(serverUrl);
-    http.addHeader("Content-Type", "application/json");
-
-    StaticJsonDocument<256> doc;
-    doc["assetId"] = "${asset.id}";
-    doc["temperature"] = temperature;
-    doc["vibration"] = vibration;
-    doc["rpm"] = rpm;
-    doc["cycleCount"] = 12480;
-
-    String payload;
-    serializeJson(doc, payload);
-    int httpCode = http.POST(payload);
-    http.end();
-  }
-  delay(2500);
-}`
-
-  const copyCode = () => {
-    navigator.clipboard.writeText(arduinoSnippet)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
-
-  const handleReset = () => {
-    if (window.confirm('Reset all recorded condition history and restore baseline seed?')) {
-      clearAllHistory()
-      setResetMessage(true)
-      setTimeout(() => setResetMessage(false), 3000)
+    if (res.ok) {
+      setStatusMsg('Settings saved and applied to live anomaly detection.')
+    } else {
+      setErrors(res.errors || ['Failed to save settings.'])
     }
   }
 
+  const targetUrl = localIps.length > 0
+    ? `http://${localIps[0].address}:5000/api/sensors`
+    : 'http://<YOUR_PC_LAN_IP>:5000/api/sensors'
+
+  const samplePayload = JSON.stringify({
+    assetId: form.assetId || 'MOTOR-001',
+    deviceId: form.deviceId || 'ESP32-001',
+    temperature: 36.4,
+    rpm: 285,
+    cycleCount: 120,
+    vibration: null,
+    dataSource: 'REAL_SENSOR',
+  }, null, 2)
+
   return (
-    <div className="page-content">
-      <div style={{ marginBottom: 24 }}>
-        <h1 style={{ fontSize: 24, fontWeight: 800, margin: '0 0 4px' }}>ESP32 &amp; System Configuration</h1>
-        <p style={{ color: 'var(--text-dim)', fontSize: 14, margin: 0 }}>
-          Configure physical sensor endpoints, engineering threshold baselines, and data ingestion.
-        </p>
-      </div>
-
-      {/* Asset Metadata */}
-      <div className="panel panel-pad settings-group">
-        <div className="section-title">Machine Identity</div>
-        <div className="settings-field">
-          <label>Asset Name</label>
-          <input className="text-input" value={name} onChange={e => setName(e.target.value)} style={{ width: 280 }} />
-        </div>
-        <div className="settings-field">
-          <label>Asset Type</label>
-          <span className="pill pill-accent">{assetType.label}</span>
-        </div>
-        <div className="settings-field">
-          <label>Hardware Prototype Testbed</label>
-          <span style={{ fontSize: 13, color: 'var(--text-dim)' }}>
-            ESP32 DevKit V1 + DS18B20 + MPU6050 + IR Optical Sensor + 12V DC Motor
-          </span>
+    <div className="page-content fade-in">
+      <div className="section-header" style={{ marginBottom: 18 }}>
+        <div>
+          <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--navy)', margin: 0 }}>
+            ESP32 Hardware &amp; Threshold Settings
+          </h1>
+          <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '3px 0 0' }}>
+            Configure machine-specific safe temperature limits, anomaly sensitivity, and ESP32 Wi-Fi setup.
+          </p>
         </div>
       </div>
 
-      {/* Data Source & ESP32 Ingestion */}
-      <div className="panel panel-pad settings-group">
-        <div className="section-title">Hardware Telemetry &amp; Ingestion Endpoint</div>
-        <p className="section-sub">Configure how MechSight receives physical sensor packets over local Wi-Fi.</p>
-
-        <div className="settings-field">
-          <div>
-            <label>Data Stream Mode</label>
-            <div className="hint">Switch between live hardware telemetry and simulated demonstration mode.</div>
-          </div>
-          <div
-            className="toggle"
-            onClick={() => setDataSource(dataSource === 'live' ? 'demo' : 'live')}
-          >
-            {dataSource === 'live' ? 'LIVE HARDWARE' : 'DEMO MODE'}
-            <span className={'toggle-track' + (dataSource === 'live' ? ' on' : '')}><span className="toggle-thumb" /></span>
-          </div>
-        </div>
-
-        <div className="settings-field">
-          <div>
-            <label>ESP32 HTTP Ingestion Endpoint URL</label>
-            <div className="hint">Target IP or local HTTP proxy where ESP32 streams JSON condition packets.</div>
-          </div>
-          <input
-            className="text-input"
-            value={esp32Endpoint}
-            onChange={e => setEsp32Endpoint(e.target.value)}
-            style={{ width: 320 }}
-          />
-        </div>
-
-        <div className="settings-field">
-          <div>
-            <label>Demo Mode Scenario</label>
-            <div className="hint">Injects simulated conditions when in Demo Mode.</div>
-          </div>
-          <select className="text-input" value={demoState || 'normal'} onChange={e => setDemoState(e.target.value)}>
-            <option value="normal">Normal (Nominal Baseline)</option>
-            <option value="warning">Warning (Elevated Vibration)</option>
-            <option value="abnormal">Abnormal (Multi-Parameter Breach)</option>
-          </select>
-        </div>
-      </div>
-
-      {/* Threshold Matrix */}
-      <div className="panel panel-pad settings-group">
-        <div className="section-title">Engineering Thresholds &amp; Weights</div>
-        <p className="section-sub">Warning and critical thresholds used by the anomaly detection and health scoring engines.</p>
-        {assetType.params.filter(p => p.warnAt !== undefined).map(p => (
-          <div className="settings-field" key={p.key}>
-            <div>
-              <label>{p.label}</label>
-              <div className="hint">
-                Baseline {p.baseline} {p.unit} · Warn {p.warnAt} {p.unit} · Crit {p.critAt} {p.unit} · Weight {Math.round(p.weight * 100)}%
-              </div>
-            </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <input className="text-input" defaultValue={p.warnAt} style={{ width: 75 }} title="Warning Threshold" />
-              <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{p.unit}</span>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Database & Storage Management */}
-      <div className="panel panel-pad settings-group">
-        <div className="section-title">Condition Storage &amp; Database</div>
-        <p className="section-sub">Manage local persistent condition records and session logs.</p>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 700 }}>Reset Condition History</div>
-            <div className="hint">Clears all stored observations and regenerates the clean baseline seed.</div>
-          </div>
-          <button className="btn" onClick={handleReset} style={{ color: 'var(--red)', borderColor: 'rgba(241,73,91,0.3)' }}>
-            Reset Database Seed
-          </button>
-        </div>
-        {resetMessage && (
-          <div style={{ marginTop: 12, color: 'var(--green)', fontSize: 12.5 }}>
-            ✓ Condition database reset successfully.
+      <form onSubmit={handleSave}>
+        {errors.length > 0 && (
+          <div className="card card-pad-sm" style={{ marginBottom: 16, background: 'var(--critical-soft)', borderColor: 'var(--critical-border)', color: 'var(--critical)' }}>
+            {errors.map((er, i) => <div key={i} style={{ fontSize: 13, fontWeight: 600 }}>• {er}</div>)}
           </div>
         )}
-      </div>
 
-      {/* ESP32 Arduino Integration Guide & Code */}
-      <div className="panel panel-pad">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-          <div className="section-title" style={{ marginBottom: 0 }}>ESP32 Physical Prototype Firmware Snippet</div>
-          <button className="btn" onClick={copyCode} style={{ fontSize: 12 }}>
-            {copied ? '✓ Copied' : '📋 Copy Arduino C++ Code'}
-          </button>
+        {statusMsg && (
+          <div className="card card-pad-sm" style={{ marginBottom: 16, background: 'var(--green-soft)', borderColor: 'var(--green-border)', color: 'var(--green)', fontSize: 13, fontWeight: 700 }}>
+            {statusMsg}
+          </div>
+        )}
+
+        {/* Machine Identity */}
+        <div className="card card-pad" style={{ marginBottom: 18 }}>
+          <h3 className="section-title" style={{ marginBottom: 12 }}>Machine Identity &amp; Monitoring</h3>
+          <div className="grid grid-3" style={{ gap: 14 }}>
+            <div>
+              <label className="label-xs">Machine Name</label>
+              <input className="input" style={{ marginTop: 4 }} value={form.machineName} onChange={e => setForm({ ...form, machineName: e.target.value })} />
+            </div>
+            <div>
+              <label className="label-xs">Asset ID</label>
+              <input className="input mono" style={{ marginTop: 4 }} value={form.assetId} onChange={e => setForm({ ...form, assetId: e.target.value })} />
+            </div>
+            <div>
+              <label className="label-xs">ESP32 Device ID</label>
+              <input className="input mono" style={{ marginTop: 4 }} value={form.deviceId} onChange={e => setForm({ ...form, deviceId: e.target.value })} />
+            </div>
+            <div>
+              <label className="label-xs">ESP32 IP Address (optional)</label>
+              <input className="input mono" style={{ marginTop: 4 }} value={form.esp32Ip || ''} onChange={e => setForm({ ...form, esp32Ip: e.target.value })} placeholder="e.g., 192.168.1.42" />
+            </div>
+            <div>
+              <label className="label-xs">Anomaly Sensitivity</label>
+              <select className="select" style={{ marginTop: 4 }} value={form.sensitivity} onChange={e => setForm({ ...form, sensitivity: e.target.value })}>
+                <option value="low">Low (+2°C tolerance)</option>
+                <option value="normal">Normal (Exact thresholds)</option>
+                <option value="high">High (-2°C early warning)</option>
+              </select>
+            </div>
+            <div>
+              <label className="label-xs">Stale Disconnect Timeout (sec)</label>
+              <input className="input mono" type="number" min={5} max={120} style={{ marginTop: 4 }} value={form.staleTimeoutSec || 10} onChange={e => setForm({ ...form, staleTimeoutSec: e.target.value })} />
+            </div>
+          </div>
         </div>
-        <p className="section-sub">
-          Flash this sketch onto your ESP32 to publish real-time DS18B20 temperature, MPU6050 vibration, and optical IR RPM directly into MechSight.
-        </p>
 
-        <pre style={{
-          background: 'var(--surface-2)',
-          border: '1px solid var(--border)',
-          borderRadius: 8,
-          padding: '16px',
-          fontSize: 11.5,
-          color: '#a0aec0',
-          overflowX: 'auto',
-          maxHeight: 280,
-          fontFamily: 'var(--font-mono)',
-        }}>
-          {arduinoSnippet}
-        </pre>
+        {/* Temperature Thresholds */}
+        <div className="card card-pad" style={{ marginBottom: 18 }}>
+          <h3 className="section-title">Temperature Operating Limits (°C)</h3>
+          <p className="section-sub">Configure safe operating limits specific to your motor. Values must satisfy Baseline &lt; Warning &lt; Abnormal &lt; Critical.</p>
+
+          <div className="grid grid-3" style={{ gap: 14 }}>
+            <div>
+              <label className="label-xs">Normal Baseline (°C)</label>
+              <input className="input mono" type="number" step="0.5" style={{ marginTop: 4 }} value={form.temperature.baseline}
+                onChange={e => setForm({ ...form, temperature: { ...form.temperature, baseline: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label-xs" style={{ color: '#9E621A' }}>Warning Threshold (°C)</label>
+              <input className="input mono" type="number" step="0.5" style={{ marginTop: 4 }} value={form.temperature.warning}
+                onChange={e => setForm({ ...form, temperature: { ...form.temperature, warning: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label-xs" style={{ color: 'var(--abnormal)' }}>Abnormal Threshold (°C)</label>
+              <input className="input mono" type="number" step="0.5" style={{ marginTop: 4 }} value={form.temperature.abnormal}
+                onChange={e => setForm({ ...form, temperature: { ...form.temperature, abnormal: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label-xs" style={{ color: 'var(--critical)' }}>Critical Safety Limit (°C)</label>
+              <input className="input mono" type="number" step="0.5" style={{ marginTop: 4 }} value={form.temperature.critical}
+                onChange={e => setForm({ ...form, temperature: { ...form.temperature, critical: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label-xs">Baseline Rise Warning (+°C)</label>
+              <input className="input mono" type="number" step="0.5" style={{ marginTop: 4 }} value={form.temperature.baselineDeviationWarn}
+                onChange={e => setForm({ ...form, temperature: { ...form.temperature, baselineDeviationWarn: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label-xs">Recovery Hysteresis (°C)</label>
+              <input className="input mono" type="number" step="0.5" min={0.5} max={10} style={{ marginTop: 4 }} value={form.temperature.hysteresis ?? 1.5}
+                onChange={e => setForm({ ...form, temperature: { ...form.temperature, hysteresis: e.target.value } })} />
+            </div>
+          </div>
+
+          <div style={{ marginTop: 18 }}>
+            <button className="btn btn-primary" type="submit" disabled={saving}>
+              {saving ? 'Saving...' : 'Save Configuration'}
+            </button>
+          </div>
+        </div>
+      </form>
+
+      {/* ESP32 Connection Guide */}
+      <div className="card card-pad">
+        <h3 className="section-title">ESP32 Wi-Fi Connection Guide</h3>
+        <p className="section-sub">Update <code className="mono">firmware/MechSight_ESP32/MechSight_ESP32.ino</code> with your Wi-Fi credentials and target URL below:</p>
+
+        <div className="grid grid-2" style={{ gap: 16 }}>
+          <div>
+            <div className="label-xs" style={{ marginBottom: 6 }}>Target Ingestion Endpoint</div>
+            <div className="code-block">POST {targetUrl}</div>
+
+            <div className="label-xs" style={{ margin: '14px 0 6px' }}>Hardware Pinout</div>
+            <div className="code-block">
+{`DS18B20 Temperature : GPIO 4 (4.7kΩ pull-up to 3.3V)
+IR Optical RPM      : GPIO 18 (Interrupt FALLING)
+MPU6050 Vibration   : SDA -> GPIO 21 | SCL -> GPIO 22
+Packet Stats        : Received ${diagnostics?.stats?.totalPacketsReceived ?? 0} | Accepted ${diagnostics?.stats?.totalPacketsAccepted ?? 0} | Rejected ${diagnostics?.stats?.totalPacketsRejected ?? 0}`}
+            </div>
+          </div>
+
+          <div>
+            <div className="label-xs" style={{ marginBottom: 6 }}>Expected JSON Payload</div>
+            <div className="code-block">{samplePayload}</div>
+          </div>
+        </div>
       </div>
     </div>
   )

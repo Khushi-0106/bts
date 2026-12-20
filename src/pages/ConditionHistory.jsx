@@ -1,187 +1,140 @@
 // ============================================================================
-// ConditionHistory.jsx — Exact Timestamped Machine Condition Log
+// ConditionHistory.jsx — Timestamped Condition Log with Search, Filter & CSV
 // ============================================================================
 
-import React, { useState, useMemo } from 'react'
+import React, { useMemo, useState } from 'react'
 import { useAssetData } from '../context/DataContext.jsx'
 
-export default function ConditionHistory() {
-  const { records, asset, assetType, exportCSV, clearAllHistory } = useAssetData()
-  const [filterState, setFilterState] = useState('ALL')
-  const [search, setSearch] = useState('')
-  const [page, setPage] = useState(1)
-  const pageSize = 15
+function badgeClass(state) {
+  if (state === 'CRITICAL') return 'badge-critical'
+  if (state === 'ABNORMAL') return 'badge-abnormal'
+  if (state === 'WARNING') return 'badge-warning'
+  if (state === 'NORMAL') return 'badge-normal'
+  return 'badge-neutral'
+}
 
-  const filteredRecords = useMemo(() => {
-    return records.filter(r => {
-      if (filterState !== 'ALL' && r.operatingState !== filterState) return false
-      if (search) {
-        const str = `${r.timestamp} ${r.operatingState} ${r.temperature} ${r.vibration} ${r.rpm}`.toLowerCase()
-        if (!str.includes(search.toLowerCase())) return false
+export default function ConditionHistory() {
+  const { history, isSandbox, exportCSV, clearRealHistory } = useAssetData()
+  const [search, setSearch] = useState('')
+  const [stateFilter, setStateFilter] = useState('ALL')
+
+  const filtered = useMemo(() => {
+    const rev = [...history].reverse()
+    return rev.filter(r => {
+      if (stateFilter !== 'ALL' && r.anomalyStatus !== stateFilter) return false
+      if (search.trim()) {
+        const q = search.toLowerCase()
+        const hay = `${r.assetId} ${r.deviceId} ${r.timestamp} ${r.anomalyStatus} ${r.temperature}`.toLowerCase()
+        if (!hay.includes(q)) return false
       }
       return true
-    }).reverse() // Most recent first
-  }, [records, filterState, search])
+    })
+  }, [history, search, stateFilter])
 
-  const totalPages = Math.ceil(filteredRecords.length / pageSize) || 1
-  const paginated = filteredRecords.slice((page - 1) * pageSize, page * pageSize)
+  const handleClear = async () => {
+    if (!window.confirm('Clear all recorded real hardware telemetry? (Configured thresholds will be preserved.)')) return
+    await clearRealHistory()
+  }
 
   return (
-    <div className="page-content">
-      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 24, flexWrap: 'wrap', gap: 14 }}>
+    <div className="page-content fade-in">
+      <div className="section-header" style={{ marginBottom: 18 }}>
         <div>
-          <h1 style={{ fontSize: 24, fontWeight: 800, margin: '0 0 4px', letterSpacing: '-0.01em' }}>
-            Machine Condition History
+          <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--navy)', margin: 0 }}>
+            Condition History
           </h1>
-          <p style={{ color: 'var(--text-dim)', fontSize: 14, margin: 0 }}>
-            {asset.id} · Exact chronological record of all monitored machine operating conditions ({records.length} stored observations).
+          <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '3px 0 0' }}>
+            {isSandbox
+              ? 'Simulated readings recorded in memory during this Sandbox session.'
+              : 'Timestamped real sensor observations stored in data/real_sensor_db.json.'}
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button className="btn" onClick={exportCSV} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span>📥</span> Export CSV
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button className="btn btn-sm btn-primary" onClick={exportCSV} disabled={history.length === 0}>
+            Export CSV
           </button>
-          <button className="btn" onClick={clearAllHistory} style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text-dim)' }}>
-            <span>🔄</span> Reset Seed
-          </button>
+          {!isSandbox && history.length > 0 && (
+            <button className="btn btn-sm btn-danger" onClick={handleClear}>
+              Clear History
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Filter and Search Bar */}
-      <div className="panel panel-pad" style={{ marginBottom: 18, padding: '14px 18px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-faint)' }}>STATE FILTER:</span>
-            {['ALL', 'NORMAL', 'WARNING', 'ABNORMAL', 'MAINTENANCE REQUIRED'].map(s => (
-              <button
-                key={s}
-                className={'filter-chip' + (filterState === s ? ' active' : '')}
-                onClick={() => { setFilterState(s); setPage(1) }}
-              >
-                {s}
-              </button>
-            ))}
-          </div>
+      {/* Filter Bar */}
+      <div className="card card-pad-sm" style={{ marginBottom: 16, display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+        <input
+          className="input"
+          style={{ maxWidth: 320 }}
+          placeholder="Search timestamp, asset ID, or value..."
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+        />
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input
-              type="text"
-              className="text-input"
-              placeholder="Search history..."
-              value={search}
-              onChange={e => { setSearch(e.target.value); setPage(1) }}
-              style={{ width: 180 }}
-            />
-          </div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {['ALL', 'NORMAL', 'WARNING', 'ABNORMAL', 'CRITICAL'].map(st => (
+            <button key={st} className={`btn-tab${stateFilter === st ? ' active' : ''}`} onClick={() => setStateFilter(st)}>
+              {st}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* History Table */}
-      <div className="panel" style={{ overflowX: 'auto', marginBottom: 18 }}>
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>TIME (UTC / LOCAL)</th>
-              <th>OPERATING STATE</th>
-              <th>TEMP (°C)</th>
-              <th>VIBRATION (g)</th>
-              <th>RPM</th>
-              <th>CYCLE COUNT</th>
-              <th>CURRENT (A)</th>
-              <th>VOLTAGE (V)</th>
-              <th>HEALTH</th>
-              <th>ANOMALY</th>
-              <th>RUNTIME</th>
-              <th>DATA SOURCE</th>
-            </tr>
-          </thead>
-          <tbody>
-            {paginated.length === 0 ? (
-              <tr>
-                <td colSpan="12" style={{ textAlign: 'center', padding: '32px 0', color: 'var(--text-faint)' }}>
-                  No historical records match the selected filter.
-                </td>
-              </tr>
-            ) : (
-              paginated.map((r, idx) => {
-                const dateObj = new Date(r.timestamp)
-                const timeStr = dateObj.toLocaleTimeString()
-                const dateStr = dateObj.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-                const stateClass = r.operatingState === 'NORMAL' ? 'pill-green' : r.operatingState === 'WARNING' ? 'pill-amber' : 'pill-red'
-
-                return (
-                  <tr key={r.id || idx}>
-                    <td className="mono" style={{ fontSize: 12 }}>
-                      <span style={{ fontWeight: 700 }}>{timeStr}</span>
-                      <span style={{ color: 'var(--text-faint)', marginLeft: 6, fontSize: 11 }}>{dateStr}</span>
+      {/* Table */}
+      <div className="card">
+        {filtered.length === 0 ? (
+          <div className="empty-state">
+            <h3>No sensor records found</h3>
+            <p>
+              {isSandbox
+                ? 'Generate readings in Sandbox Mode to populate the simulated log.'
+                : 'Connect the ESP32 and DS18B20 to begin logging timestamped hardware readings.'}
+            </p>
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  <th>Asset / Device</th>
+                  <th>Temperature</th>
+                  <th>Vibration</th>
+                  <th>RPM</th>
+                  <th>Health</th>
+                  <th>State</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.slice(0, 200).map(r => (
+                  <tr key={r.id}>
+                    <td className="mono" style={{ fontSize: 12 }}>{new Date(r.timestamp).toLocaleString()}</td>
+                    <td>
+                      <div style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--navy)' }}>{r.assetId}</div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>{r.deviceId}</div>
+                    </td>
+                    <td className="mono" style={{ fontWeight: 700, color: 'var(--navy)' }}>
+                      {r.temperature !== null && r.temperature !== undefined ? `${r.temperature.toFixed(1)} °C` : '—'}
+                    </td>
+                    <td className="mono">{r.vibration !== null && r.vibration !== undefined ? `${r.vibration} g` : '—'}</td>
+                    <td className="mono">{r.rpm !== null && r.rpm !== undefined ? `${r.rpm}` : '—'}</td>
+                    <td className="mono">{r.healthScore !== null && r.healthScore !== undefined ? `${r.healthScore}%` : '—'}</td>
+                    <td>
+                      <span className={`badge ${badgeClass(r.anomalyStatus)}`}>{r.anomalyStatus || 'NO_DATA'}</span>
                     </td>
                     <td>
-                      <span className={'pill ' + stateClass} style={{ fontSize: 10.5 }}>
-                        <span className="pill-dot" /> {r.operatingState}
-                      </span>
-                    </td>
-                    <td className="mono" style={{ fontWeight: 600, color: (r.temperature > 50 ? 'var(--amber)' : 'inherit') }}>
-                      {r.temperature !== undefined ? `${r.temperature}°C` : '—'}
-                    </td>
-                    <td className="mono" style={{ fontWeight: 600, color: (r.vibration > 0.5 ? 'var(--amber)' : 'inherit') }}>
-                      {r.vibration !== undefined ? `${r.vibration} g` : '—'}
-                    </td>
-                    <td className="mono">{r.rpm !== undefined ? r.rpm : '—'}</td>
-                    <td className="mono">{r.cycleCount !== undefined ? r.cycleCount.toLocaleString() : '—'}</td>
-                    <td className="mono">{r.current !== undefined ? `${r.current} A` : '—'}</td>
-                    <td className="mono">{r.voltage !== undefined ? `${r.voltage} V` : '—'}</td>
-                    <td className="mono" style={{ fontWeight: 700, color: r.healthScore >= 80 ? 'var(--green)' : r.healthScore >= 55 ? 'var(--amber)' : 'var(--red)' }}>
-                      {r.healthScore !== undefined ? `${r.healthScore}%` : '—'}
-                    </td>
-                    <td className="mono">
-                      <span style={{ color: r.anomalyScore >= 40 ? 'var(--red)' : r.anomalyScore >= 15 ? 'var(--amber)' : 'var(--green)' }}>
-                        {r.anomalyScore}
-                      </span>
-                    </td>
-                    <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
-                      {r.runtimeFormatted || '—'}
-                    </td>
-                    <td>
-                      <span className={`source-badge ${r.source === 'live' ? 'source-tag-real' : 'source-tag-sim'}`} style={{ fontSize: 9.5 }}>
-                        {r.source === 'live' ? 'LIVE HARDWARE' : 'SIMULATED'}
+                      <span className={`badge ${r.dataSource === 'SIMULATED' ? 'badge-sandbox' : 'badge-teal'}`} style={{ fontSize: 10 }}>
+                        {r.dataSource === 'SIMULATED' ? 'SIMULATED' : 'REAL SENSOR'}
                       </span>
                     </td>
                   </tr>
-                )
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      {/* Pagination Bar */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ fontSize: 12, color: 'var(--text-faint)' }}>
-          Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, filteredRecords.length)} of {filteredRecords.length} observations
-        </div>
-
-        <div style={{ display: 'flex', gap: 6 }}>
-          <button
-            className="btn"
-            disabled={page <= 1}
-            onClick={() => setPage(p => Math.max(1, p - 1))}
-            style={{ padding: '6px 12px', opacity: page <= 1 ? 0.4 : 1 }}
-          >
-            Previous
-          </button>
-          <div style={{ display: 'flex', alignItems: 'center', padding: '0 10px', fontSize: 12, fontWeight: 700 }}>
-            Page {page} of {totalPages}
+                ))}
+              </tbody>
+            </table>
           </div>
-          <button
-            className="btn"
-            disabled={page >= totalPages}
-            onClick={() => setPage(p => Math.min(totalPages, p + 1))}
-            style={{ padding: '6px 12px', opacity: page >= totalPages ? 0.4 : 1 }}
-          >
-            Next
-          </button>
-        </div>
+        )}
       </div>
     </div>
   )

@@ -1,103 +1,167 @@
 // ============================================================================
-// AnomalyDetection.jsx — Anomaly Intelligence & Event Log
+// AnomalyDetection.jsx — Dedicated Explainable Anomaly Analysis Page
 // ============================================================================
 
-import React from 'react'
+import React, { useMemo, useState } from 'react'
 import { useAssetData } from '../context/DataContext.jsx'
-import AnomalyPanel from '../components/AnomalyPanel.jsx'
+import AnomalyAnalysisView from '../components/AnomalyAnalysisView.jsx'
+import { formatDuration } from '../utils/tempAnomalyEngine.js'
 
-const ROADMAP = [
-  { name: 'Baseline-Deviation Anomaly Detection', active: true, note: 'Statistical threshold & baseline tracking across sensors.' },
-  { name: 'Explainable Health Scoring', active: true, note: 'Multi-factor weighted health assessment engine.' },
-  { name: 'Machine Operating State Tracking', active: true, note: 'Normal, Warning, Abnormal, Maintenance Required transitions.' },
-  { name: 'Remaining Useful Life (RUL) Prediction', active: false, note: 'Requires long-horizon historical run-to-failure datasets.' },
-  { name: 'ML Fault Classification', active: false, note: 'Requires labeled machine degradation training data.' },
-]
+function badgeClass(sev) {
+  if (sev === 'CRITICAL') return 'badge-critical'
+  if (sev === 'ABNORMAL') return 'badge-abnormal'
+  if (sev === 'WARNING') return 'badge-warning'
+  return 'badge-normal'
+}
 
 export default function AnomalyDetection() {
-  const { asset, anomalies } = useAssetData()
+  const {
+    anomalies,
+    currentAnalysis,
+    isSandbox,
+    acknowledgeAnomaly,
+    resolveAnomaly,
+  } = useAssetData()
+
+  const [severityFilter, setSeverityFilter] = useState('ALL')
+  const [statusFilter, setStatusFilter] = useState('ALL')
+  const [expandedId, setExpandedId] = useState(null)
+
+  const filtered = useMemo(() => {
+    return anomalies.filter(a => {
+      if (severityFilter !== 'ALL' && a.severity !== severityFilter) return false
+      if (statusFilter !== 'ALL' && a.status !== statusFilter) return false
+      return true
+    })
+  }, [anomalies, severityFilter, statusFilter])
+
+  const activeCount = anomalies.filter(a => a.status === 'ACTIVE').length
 
   return (
-    <div className="page-content">
-      <div style={{ marginBottom: 24 }}>
-        <h1 style={{ fontSize: 24, fontWeight: 800, margin: '0 0 4px' }}>Anomaly Detection &amp; Diagnostics</h1>
-        <p style={{ color: 'var(--text-dim)', fontSize: 14, margin: 0 }}>
-          {asset.id} · Baseline-deviation analysis, explainable anomaly logging, and predictive maintenance roadmap.
-        </p>
+    <div className="page-content fade-in">
+      <div className="section-header" style={{ marginBottom: 18 }}>
+        <div>
+          <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--navy)', margin: 0 }}>
+            Explainable Anomaly Analysis
+          </h1>
+          <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '3px 0 0' }}>
+            {isSandbox
+              ? 'Investigating simulated Sandbox temperature anomalies (not real hardware data).'
+              : 'Active and historical temperature anomalies with possible causes, risks, and corrective actions.'}
+          </p>
+        </div>
+        <span className={`badge ${activeCount > 0 ? 'badge-critical' : 'badge-normal'}`}>
+          {activeCount} Active Anomaly Incident(s)
+        </span>
       </div>
 
-      <div className="grid grid-2" style={{ alignItems: 'start', marginBottom: 24 }}>
-        <AnomalyPanel />
+      {/* Filters */}
+      <div className="card card-pad-sm" style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <span className="label-xs" style={{ marginRight: 6 }}>Severity:</span>
+          {['ALL', 'CRITICAL', 'ABNORMAL', 'WARNING'].map(sev => (
+            <button key={sev} className={`btn-tab${severityFilter === sev ? ' active' : ''}`} onClick={() => setSeverityFilter(sev)}>
+              {sev}
+            </button>
+          ))}
+        </div>
 
-        <div className="panel panel-pad">
-          <div className="section-title">AIoT Predictive Intelligence Roadmap</div>
-          <p className="section-sub">Active condition capabilities vs. machine-learning extensions requiring run-to-failure data.</p>
-          <div className="predictive-row">
-            {ROADMAP.map(r => (
-              <div className="predictive-item" key={r.name}>
-                <div>
-                  <div className="predictive-name">{r.name}</div>
-                  {r.note && <div style={{ fontSize: 11.5, color: 'var(--text-faint)', marginTop: 2 }}>{r.note}</div>}
-                </div>
-                <span className="predictive-status" style={{ color: r.active ? 'var(--green)' : 'var(--text-faint)' }}>
-                  <span style={{ fontSize: 14 }}>{r.active ? '●' : '○'}</span> {r.active ? 'ACTIVE' : 'ROADMAP'}
-                </span>
-              </div>
-            ))}
-          </div>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <span className="label-xs" style={{ marginRight: 6 }}>Status:</span>
+          {['ALL', 'ACTIVE', 'RESOLVED'].map(st => (
+            <button key={st} className={`btn-tab${statusFilter === st ? ' active' : ''}`} onClick={() => setStatusFilter(st)}>
+              {st}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Recorded Anomalies Log */}
-      <div className="panel panel-pad">
-        <div className="section-title">Recorded Anomaly Events</div>
-        <p className="section-sub">Historical log of every statistical deviation detected during operation.</p>
+      {/* Anomaly Incidents List */}
+      <div className="card" style={{ marginBottom: 22 }}>
+        <div className="card-pad" style={{ borderBottom: '1px solid var(--border)' }}>
+          <h3 className="section-title">Anomaly Incidents ({filtered.length})</h3>
+          <p className="section-sub">Click any incident to expand the full 4-section investigation view.</p>
+        </div>
 
-        {anomalies.length === 0 ? (
-          <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--text-faint)' }}>
-            No anomaly events recorded for this machine. Operating within nominal baseline.
+        {filtered.length === 0 ? (
+          <div className="empty-state">
+            <h3>No anomalies match the current filters</h3>
+            <p>
+              {isSandbox
+                ? 'Trigger a Warning, Abnormal, or Critical temperature in Sandbox Mode to inspect an incident.'
+                : 'No real hardware temperature anomalies have been recorded yet.'}
+            </p>
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            {anomalies.map((anom, idx) => (
-              <div className="panel" key={anom.id || idx} style={{ padding: '16px', background: 'var(--surface-2)' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <span style={{ fontWeight: 800, fontSize: 15 }}>{anom.parameter} Deviation</span>
-                    <span className={`pill ${anom.severity === 'CRITICAL' ? 'pill-red' : 'pill-amber'}`} style={{ fontSize: 10.5 }}>
-                      {anom.severity}
-                    </span>
-                  </div>
-                  <span className="mono" style={{ fontSize: 12, color: 'var(--text-faint)' }}>
-                    {new Date(anom.timestamp).toLocaleString()}
-                  </span>
-                </div>
+          <div>
+            {filtered.map(anom => {
+              const isExpanded = expandedId === anom.id || (expandedId === null && anom.status === 'ACTIVE')
+              return (
+                <div key={anom.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                  <div
+                    onClick={() => setExpandedId(isExpanded ? '' : anom.id)}
+                    style={{
+                      padding: '15px 20px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      flexWrap: 'wrap',
+                      background: isExpanded ? 'var(--surface-muted)' : 'var(--surface)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                      <span className={`badge ${badgeClass(anom.severity)}`}>{anom.severity}</span>
+                      <span className={`badge ${anom.status === 'ACTIVE' ? 'badge-critical' : 'badge-normal'}`}>{anom.status}</span>
+                      <strong className="mono" style={{ fontSize: 15, color: 'var(--navy)' }}>
+                        {anom.currentTemperature ?? anom.peakTemperature}°C
+                      </strong>
+                      <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                        Peak {anom.peakTemperature}°C · {anom.deviationLabel} · Duration {formatDuration(anom.durationSeconds)}
+                      </span>
+                    </div>
 
-                <div className="grid grid-3" style={{ marginBottom: 10, fontSize: 13 }}>
-                  <div>
-                    <span style={{ color: 'var(--text-faint)', fontSize: 11 }}>OBSERVED: </span>
-                    <span className="mono" style={{ fontWeight: 700, color: 'var(--red)' }}>{anom.observedValue}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }} onClick={e => e.stopPropagation()}>
+                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        {new Date(anom.startedAt || anom.timestamp).toLocaleString()}
+                      </span>
+                      {!anom.acknowledged && (
+                        <button className="btn btn-sm" onClick={() => acknowledgeAnomaly(anom.id)}>
+                          Acknowledge
+                        </button>
+                      )}
+                      {anom.acknowledged && <span className="badge badge-blue">Ack’d</span>}
+                      {anom.status === 'ACTIVE' && (
+                        <button className="btn btn-sm btn-primary" onClick={() => resolveAnomaly(anom.id)}>
+                          Mark Resolved
+                        </button>
+                      )}
+                      <button className="btn btn-sm" onClick={() => setExpandedId(isExpanded ? '' : anom.id)}>
+                        {isExpanded ? 'Hide' : 'Investigate'}
+                      </button>
+                    </div>
                   </div>
-                  <div>
-                    <span style={{ color: 'var(--text-faint)', fontSize: 11 }}>EXPECTED RANGE: </span>
-                    <span className="mono">{anom.expectedRange}</span>
-                  </div>
-                  <div>
-                    <span style={{ color: 'var(--text-faint)', fontSize: 11 }}>DEVIATION: </span>
-                    <span className="mono">{anom.deviation}</span>
-                  </div>
-                </div>
 
-                <div className="pattern-box" style={{ marginTop: 6, padding: '10px 14px' }}>
-                  <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-faint)', marginBottom: 2 }}>EXPLANATION &amp; RECOMMENDATION</div>
-                  <div style={{ fontSize: 13, color: 'var(--text)', marginBottom: 4 }}>{anom.explanation}</div>
-                  <div style={{ fontSize: 12.5, color: 'var(--accent)', fontWeight: 600 }}>Suggested Action: {anom.recommendation}</div>
+                  {isExpanded && (
+                    <div style={{ padding: 20, background: 'var(--bg)' }}>
+                      <AnomalyAnalysisView analysis={anom.analysis || currentAnalysis} />
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>
+
+      {/* Live Current Thermal Evaluation (if no active anomaly selected) */}
+      {currentAnalysis && activeCount === 0 && (
+        <div>
+          <h3 className="section-title" style={{ marginBottom: 12 }}>Current Baseline Thermal Evaluation</h3>
+          <AnomalyAnalysisView analysis={currentAnalysis} />
+        </div>
+      )}
     </div>
   )
 }

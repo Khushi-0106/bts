@@ -1,107 +1,80 @@
 // ============================================================================
-// MachineTimelinePage.jsx — Chronological Machine Condition Events Stream
+// MachineTimelinePage.jsx — Chronological Operational Audit Trail
 // ============================================================================
 
 import React, { useState } from 'react'
 import { useAssetData } from '../context/DataContext.jsx'
 
-const SEV_COLOR = {
-  INFO: 'pill-neutral',
-  WARNING: 'pill-amber',
-  CRITICAL: 'pill-red',
+function colorForSeverity(sev) {
+  if (sev === 'CRITICAL') return 'var(--critical)'
+  if (sev === 'ABNORMAL') return 'var(--abnormal)'
+  if (sev === 'WARNING') return 'var(--warning)'
+  if (sev === 'NORMAL') return 'var(--green)'
+  return 'var(--blue)'
 }
 
 export default function MachineTimelinePage() {
-  const { events, asset } = useAssetData()
-  const [filter, setFilter] = useState('ALL')
+  const { events, isSandbox } = useAssetData()
+  const [typeFilter, setTypeFilter] = useState('ALL')
 
-  const filteredEvents = events.filter(e => {
-    if (filter === 'ALL') return true
-    return e.severity === filter
-  })
+  const filtered = events.filter(e => typeFilter === 'ALL' || e.type === typeFilter)
 
   return (
-    <div className="page-content">
-      <div style={{ marginBottom: 24 }}>
-        <h1 style={{ fontSize: 24, fontWeight: 800, margin: '0 0 4px', letterSpacing: '-0.01em' }}>
-          Machine Condition Timeline
-        </h1>
-        <p style={{ color: 'var(--text-dim)', fontSize: 14, margin: 0 }}>
-          {asset.id} · Audit trail of state transitions, threshold breaches, anomaly triggers, and automated system responses.
-        </p>
-      </div>
-
-      {/* Filter Bar */}
-      <div className="panel panel-pad" style={{ marginBottom: 20, padding: '12px 18px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-faint)' }}>SEVERITY FILTER:</span>
-          {['ALL', 'INFO', 'WARNING', 'CRITICAL'].map(s => (
-            <button
-              key={s}
-              className={'filter-chip' + (filter === s ? ' active' : '')}
-              onClick={() => setFilter(s)}
-            >
-              {s}
-            </button>
-          ))}
+    <div className="page-content fade-in">
+      <div className="section-header" style={{ marginBottom: 18 }}>
+        <div>
+          <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--navy)', margin: 0 }}>
+            Machine Timeline
+          </h1>
+          <p style={{ fontSize: 13, color: 'var(--text-muted)', margin: '3px 0 0' }}>
+            {isSandbox
+              ? 'Simulated timeline events for the active Sandbox session.'
+              : 'Hardware connections, threshold breaches, escalations, recoveries, and maintenance logs.'}
+          </p>
         </div>
       </div>
 
-      {/* Timeline Stream */}
-      <div className="panel panel-pad">
-        {filteredEvents.length === 0 ? (
-          <div style={{ padding: '32px 0', textAlign: 'center', color: 'var(--text-faint)' }}>
-            No operational events logged in this category.
+      <div className="card card-pad-sm" style={{ marginBottom: 16, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        {['ALL', 'HARDWARE_CONNECTED', 'HARDWARE_DISCONNECTED', 'ANOMALY_DETECTED', 'ANOMALY_ESCALATED', 'RECOVERY', 'MAINTENANCE', 'SETTINGS_UPDATED'].map(t => (
+          <button key={t} className={`btn-tab${typeFilter === t ? ' active' : ''}`} onClick={() => setTypeFilter(t)}>
+            {t.replace(/_/g, ' ')}
+          </button>
+        ))}
+      </div>
+
+      <div className="card card-pad">
+        {filtered.length === 0 ? (
+          <div className="empty-state">
+            <h3>No timeline events recorded</h3>
+            <p>Events appear automatically when hardware connects/disconnects, anomalies trigger, or temperature recovers.</p>
           </div>
         ) : (
-          <div className="timeline">
-            {filteredEvents.map((ev, i) => {
-              const d = new Date(ev.timestamp)
-              const timeStr = d.toLocaleTimeString()
-              const dateStr = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
-              const pillClass = SEV_COLOR[ev.severity] || 'pill-neutral'
-
-              return (
-                <div className="timeline-item" key={ev.id || i}>
-                  <div className="timeline-marker">
-                    <div
-                      className="timeline-dot"
-                      style={{
-                        background: ev.severity === 'CRITICAL' ? 'var(--red)' : ev.severity === 'WARNING' ? 'var(--amber)' : 'var(--accent)',
-                      }}
-                    />
-                    {i < filteredEvents.length - 1 && <div className="timeline-line" />}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {filtered.map(evt => (
+              <div
+                key={evt.id}
+                style={{
+                  padding: '12px 16px',
+                  borderLeft: `4px solid ${colorForSeverity(evt.severity)}`,
+                  background: 'var(--surface-muted)',
+                  borderRadius: '0 8px 8px 0',
+                  borderTop: '1px solid var(--border)',
+                  borderRight: '1px solid var(--border)',
+                  borderBottom: '1px solid var(--border)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 13.5, color: 'var(--navy)' }}>{evt.title}</strong>
+                    <span className="badge badge-neutral" style={{ fontSize: 10 }}>{evt.type?.replace(/_/g, ' ')}</span>
                   </div>
-
-                  <div className="timeline-content" style={{ flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span className="timeline-title" style={{ fontSize: 14 }}>{ev.parameter}</span>
-                        <span className={'pill ' + pillClass} style={{ fontSize: 10 }}>{ev.severity}</span>
-                      </div>
-                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        {timeStr} · {dateStr}
-                      </span>
-                    </div>
-
-                    <div style={{ fontSize: 13.5, color: 'var(--text)', marginBottom: 6 }}>
-                      {ev.observedCondition}
-                    </div>
-
-                    {ev.systemResponse && (
-                      <div className="pattern-box" style={{ marginTop: 6, padding: '8px 12px', background: 'var(--surface)' }}>
-                        <div style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--text-faint)', letterSpacing: '0.04em' }}>
-                          SYSTEM RESPONSE
-                        </div>
-                        <div style={{ fontSize: 12.5, color: 'var(--text-dim)', marginTop: 2 }}>
-                          {ev.systemResponse}
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                  <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                    {new Date(evt.timestamp).toLocaleString()}
+                  </span>
                 </div>
-              )
-            })}
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 4 }}>{evt.detail}</div>
+              </div>
+            ))}
           </div>
         )}
       </div>

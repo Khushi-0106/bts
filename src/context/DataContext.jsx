@@ -1,339 +1,615 @@
 // ============================================================================
-// DataContext.jsx — Real Hardware Telemetry & Condition State Engine
+// DataContext.jsx — Dual-Mode Telemetry Engine (Real Hardware | Isolated Sandbox)
+// ============================================================================
+// Real Hardware Mode is ALWAYS the default.
+// Sandbox Mode is 100% isolated in React state and NEVER writes to real_sensor_db.json.
 // ============================================================================
 
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { ASSET_TYPES, ASSETS } from '../data/assetData.js'
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  startReadingStream,
+  connectHardwareStream,
+  fetchLatestHardwareReading,
   fetchHardwareHistory,
   fetchHardwareSessions,
   fetchHardwareAnomalies,
+  fetchHardwareEvents,
+  fetchMaintenanceItems,
+  fetchSettings,
   fetchDeviceDiagnostics,
+  acknowledgeHardwareAnomaly,
+  resolveHardwareAnomaly,
+  updateMaintenanceItem,
+  createMaintenanceItem,
+  saveSettings as apiSaveSettings,
 } from '../services/sensorService.js'
-import { generateHistory } from '../data/simulatedData.js'
-import { computeHealth, primaryFactorNarrative, statusMeta } from '../utils/healthScore.js'
-import { computeAnomaly, anomalyNarrative } from '../utils/anomalyDetection.js'
-import { storageService, formatRuntime } from '../services/storageService.js'
+import {
+  DEFAULT_SETTINGS,
+  SEVERITY_RANK,
+  classifyTemperature,
+  buildExplainableAnalysis,
+  isValidTemperature,
+} from '../utils/tempAnomalyEngine.js'
 
 const DataContext = createContext(null)
 
 export function DataProvider({ children }) {
-  const [assetId, setAssetId] = useState('MOTOR-001')
-  const [dataSource, setDataSource] = useState('live') // 'live' (Real Hardware) | 'demo' (Simulation Mode)
-  const [demoState, setDemoState] = useState('normal') // 'normal' | 'warning' | 'abnormal'
-  const [esp32Endpoint, setEsp32Endpoint] = useState('http://192.168.1.8:5000/api/sensors')
+  // Primary mode: 'live' (Real Hardware) | 'sandbox' (Isolated Simulation)
+  const [dataSource, setDataSource] = useState('live')
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS)
+  const [localIps, setLocalIps] = useState([])
+  const [notifications, setNotifications] = useState([])
 
-  // Real Hardware Telemetry State
+  // --------------------------------------------------------------------------
+  // REAL HARDWARE STATE (Backed by Express + data/real_sensor_db.json)
+  // --------------------------------------------------------------------------
   const [realReading, setRealReading] = useState(null)
   const [realHistory, setRealHistory] = useState([])
   const [realSessions, setRealSessions] = useState([])
   const [realAnomalies, setRealAnomalies] = useState([])
+  const [realEvents, setRealEvents] = useState([])
+  const [realMaintenance, setRealMaintenance] = useState([])
+  const [diagnostics, setDiagnostics] = useState(null)
   const [hardwareStatus, setHardwareStatus] = useState({
     isOnline: false,
+    connectionState: 'NO_DATA',
     secondsAgo: null,
-    statusText: '🔴 HARDWARE OFFLINE',
+    statusText: 'HARDWARE NOT CONNECTED',
   })
-  const [diagnostics, setDiagnostics] = useState(null)
+  const [sensorStatus, setSensorStatus] = useState({
+    ds18b20: 'NO_DATA',
+    irSensor: 'NO_DATA',
+    mpu6050: 'NOT_CONNECTED',
+    currentSensor: 'UNAVAILABLE',
+    voltageSensor: 'UNAVAILABLE',
+  })
 
-  // Demo Mode State (Completely separate sandbox)
-  const [demoReading, setDemoReading] = useState(null)
-  const [demoHistory, setDemoHistory] = useState([])
+  // --------------------------------------------------------------------------
+  // ISOLATED SANDBOX STATE (In-memory ONLY — never persisted to real DB)
+  // --------------------------------------------------------------------------
+  const [sandboxTemp, setSandboxTemp] = useState(35.0)
+  const [sandboxVib, setSandboxVib] = useState(0.28)
+  const [sandboxRpm, setSandboxRpm] = useState(285)
+  const [sandboxCurrent, setSandboxCurrent] = useState(3.8)
+  const [sandboxIncludeVib, setSandboxIncludeVib] = useState(true)
+  const [sandboxIncludeRpm, setSandboxIncludeRpm] = useState(true)
+  const [sandboxIncludeCurrent, setSandboxIncludeCurrent] = useState(false)
+  const [sandboxRamping, setSandboxRamping] = useState(false)
+  const [sandboxHistory, setSandboxHistory] = useState([])
+  const [sandboxAnomalies, setSandboxAnomalies] = useState([])
+  const [sandboxEvents, setSandboxEvents] = useState([])
+  const [sandboxMaintenance, setSandboxMaintenance] = useState([])
+  const sandboxStartRef = useRef(Date.now())
 
-  const asset = ASSETS.find(a => a.id === assetId) || {
-    id: assetId,
-    type: 'industrial_motor',
-    name: 'Industrial DC Motor Testbed',
-    installed: '2026',
-    location: 'AIoT Hardware Testbed — Rig 1',
-    mcu: 'ESP32 DevKit V1 (Wi-Fi/HTTP)',
-    sensors: 'DS18B20 (GPIO4) + Optical IR (GPIO18)',
-  }
-  const assetTypeKey = asset.type || 'industrial_motor'
-  const assetType = ASSET_TYPES[assetTypeKey] || ASSET_TYPES.industrial_motor
+  const pushNotification = useCallback((notif) => {
+    setNotifications(prev => [
+      {
+        id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        timestamp: new Date().toISOString(),
+        read: false,
+        ...notif,
+      },
+      ...prev.slice(0, 29),
+    ])
+  }, [])
 
-  // 1. Fetch Real Hardware Records from Backend API
-  const refreshRealData = async () => {
-    if (dataSource === 'live') {
-      const [hist, sess, anom, diag] = await Promise.all([
-        fetchHardwareHistory(assetId),
-        fetchHardwareSessions(assetId),
-        fetchHardwareAnomalies(assetId),
-        fetchDeviceDiagnostics(),
-      ])
-      setRealHistory(hist)
-      setRealSessions(sess)
-      setRealAnomalies(anom)
-      setDiagnostics(diag)
+  const markAllNotificationsRead = useCallback(() => {
+    setNotifications(prev => prev.map(n => ({ ...n, read: true })))
+  }, [])
+
+  // Fetch all real hardware state
+  const refreshRealData = useCallback(async () => {
+    const [latestRes, histRes, sess, anoms, evts, maint, diag, settingsRes] = await Promise.all([
+      fetchLatestHardwareReading(),
+      fetchHardwareHistory(null, 'all'),
+      fetchHardwareSessions(),
+      fetchHardwareAnomalies(),
+      fetchHardwareEvents(),
+      fetchMaintenanceItems(),
+      fetchDeviceDiagnostics(),
+      fetchSettings(),
+    ])
+
+    if (latestRes) {
+      if (latestRes.latest) setRealReading(latestRes.latest)
+      setHardwareStatus({
+        isOnline: latestRes.isOnline,
+        connectionState: latestRes.connectionState || (latestRes.isOnline ? 'ONLINE' : 'OFFLINE'),
+        secondsAgo: latestRes.secondsAgo,
+        statusText: latestRes.statusText || 'HARDWARE NOT CONNECTED',
+      })
+      if (latestRes.sensorStatus) setSensorStatus(latestRes.sensorStatus)
     }
-  }
+    if (histRes?.records) setRealHistory(histRes.records)
+    setRealSessions(sess || [])
+    setRealAnomalies(anoms || [])
+    setRealEvents(evts || [])
+    setRealMaintenance(maint || [])
+    if (diag) setDiagnostics(diag)
+    if (settingsRes?.settings) setSettings(settingsRes.settings)
+    if (settingsRes?.localIps) setLocalIps(settingsRes.localIps)
+  }, [])
 
+  // Initial load + gentle 5s status refresh
   useEffect(() => {
     refreshRealData()
-    const interval = setInterval(refreshRealData, 4000)
-    return () => clearInterval(interval)
-  }, [assetId, dataSource])
+    const timer = setInterval(async () => {
+      const latestRes = await fetchLatestHardwareReading()
+      setHardwareStatus({
+        isOnline: latestRes.isOnline,
+        connectionState: latestRes.connectionState || (latestRes.isOnline ? 'ONLINE' : 'OFFLINE'),
+        secondsAgo: latestRes.secondsAgo,
+        statusText: latestRes.statusText || 'HARDWARE NOT CONNECTED',
+      })
+      if (latestRes.sensorStatus) setSensorStatus(latestRes.sensorStatus)
+    }, 3000)
+    return () => clearInterval(timer)
+  }, [refreshRealData])
 
-  // 2. Stream Ingestion Subscription
+  // Real-time SSE subscription for zero-latency hardware telemetry
   useEffect(() => {
-    const unsubscribe = startReadingStream({
-      assetTypeKey,
-      demoState,
-      source: dataSource,
-      onReading: (reading) => {
-        if (dataSource === 'live') {
-          setRealReading(reading)
-          setRealHistory(prev => {
-            const exists = prev.some(r => r.id === reading.id || (r.timestamp === reading.timestamp && r.deviceId === reading.deviceId))
-            if (exists) return prev
-            return [...prev, reading]
-          })
-        } else {
-          setDemoReading(reading)
-        }
+    const close = connectHardwareStream({
+      onReading: (record) => {
+        setRealReading(record)
+        if (record.sensorStatus) setSensorStatus(record.sensorStatus)
+        setRealHistory(prev => {
+          if (prev.some(r => r.id === record.id)) return prev
+          return [...prev.slice(-1999), record]
+        })
       },
-      onDeviceStatus: (status) => {
-        if (dataSource === 'live') {
-          setHardwareStatus(status)
-        }
+      onDeviceStatus: (st) => {
+        setHardwareStatus(st)
+      },
+      onAnomaly: (anom) => {
+        setRealAnomalies(prev => {
+          const idx = prev.findIndex(a => a.id === anom.id)
+          if (idx >= 0) {
+            const next = [...prev]
+            next[idx] = anom
+            return next
+          }
+          return [anom, ...prev]
+        })
+        pushNotification({
+          source: 'REAL_SENSOR',
+          severity: anom.severity,
+          title: `Real Hardware ${anom.severity}: ${anom.currentTemperature}°C`,
+          detail: anom.explanation,
+          anomalyId: anom.id,
+        })
+        // Refresh maintenance items since backend auto-creates linked inspection
+        fetchMaintenanceItems().then(setRealMaintenance)
+      },
+      onAnomalyUpdated: (anom) => {
+        setRealAnomalies(prev => prev.map(a => a.id === anom.id ? anom : a))
+      },
+      onRecovery: (anom) => {
+        setRealAnomalies(prev => prev.map(a => a.id === anom.id ? anom : a))
+        pushNotification({
+          source: 'REAL_SENSOR',
+          severity: 'NORMAL',
+          title: `Recovered: ${anom.recoveryTemperature}°C`,
+          detail: 'Temperature returned safely below threshold.',
+        })
+      },
+      onEvent: (evt) => {
+        setRealEvents(prev => [evt, ...prev.slice(0, 199)])
+      },
+      onSettings: (nextSettings) => {
+        setSettings(nextSettings)
+      },
+      onCleared: () => {
+        setRealReading(null)
+        setRealHistory([])
+        setRealSessions([])
+        setRealAnomalies([])
+        setRealEvents([])
+        setRealMaintenance([])
       },
     })
-    return unsubscribe
-  }, [assetId, assetTypeKey, dataSource, demoState])
+    return close
+  }, [pushNotification])
 
-  // Active Reading depends strictly on current mode
-  const activeReading = useMemo(() => {
-    if (dataSource === 'live') {
-      return realReading
+  // --------------------------------------------------------------------------
+  // SANDBOX SIMULATION ENGINE (Strictly isolated)
+  // --------------------------------------------------------------------------
+  const recordSandboxPoint = useCallback((tempVal, vibVal, rpmVal, curVal) => {
+    const ts = new Date().toISOString()
+    const temp = +Number(tempVal).toFixed(1)
+    const vib = sandboxIncludeVib ? +Number(vibVal).toFixed(2) : null
+    const rpm = sandboxIncludeRpm ? Math.round(Number(rpmVal)) : null
+    const current = sandboxIncludeCurrent ? +Number(curVal).toFixed(2) : null
+
+    const cls = classifyTemperature(temp, settings.temperature, settings.sensitivity)
+    const score = cls.state === 'CRITICAL' ? 22
+      : cls.state === 'ABNORMAL' ? 48
+        : cls.state === 'WARNING' ? 72
+          : Math.round(Math.max(82, 100 - Math.max(0, temp - settings.temperature.baseline) * 1.5))
+
+    const rec = {
+      id: `sim_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      assetId: settings.assetId,
+      deviceId: 'SANDBOX-SIM',
+      timestamp: ts,
+      temperature: temp,
+      vibration: vib,
+      rpm,
+      cycleCount: Math.round((Date.now() - sandboxStartRef.current) / 300),
+      current,
+      voltage: sandboxIncludeCurrent ? 12.0 : null,
+      healthScore: score,
+      anomalyScore: cls.deviationPct ?? 0,
+      anomalyStatus: cls.state,
+      operatingState: cls.state,
+      dataSource: 'SIMULATED',
+      sensorStatus: {
+        ds18b20: 'SIMULATED',
+        irSensor: sandboxIncludeRpm ? 'SIMULATED' : 'NOT_INCLUDED',
+        mpu6050: sandboxIncludeVib ? 'SIMULATED' : 'NOT_INCLUDED',
+        currentSensor: sandboxIncludeCurrent ? 'SIMULATED' : 'UNAVAILABLE',
+        voltageSensor: sandboxIncludeCurrent ? 'SIMULATED' : 'UNAVAILABLE',
+      },
     }
-    return demoReading
-  }, [dataSource, realReading, demoReading])
 
-  // Active History
-  const activeRecords = useMemo(() => {
-    if (dataSource === 'live') {
-      return realHistory
-    }
-    return storageService.getRecords(assetId) || []
-  }, [dataSource, realHistory, assetId])
+    setSandboxHistory(prev => [...prev.slice(-179), rec])
 
-  // Compute Health & Anomaly based on real sensors
-  const health = useMemo(() => {
-    if (dataSource === 'live') {
-      if (!realReading) {
-        return {
-          score: 100,
-          factors: [],
-          status: 'OFFLINE',
-          operatingState: 'OFFLINE',
-          primaryFactor: null,
-          abnormalParameters: [],
+    // Isolated sandbox anomaly grouping & recovery
+    setSandboxAnomalies(prev => {
+      const idx = prev.findIndex(a => a.status === 'ACTIVE')
+      const existing = idx >= 0 ? prev[idx] : null
+      const isAbn = SEVERITY_RANK[cls.state] >= SEVERITY_RANK.WARNING
+      const hysteresis = settings.temperature.hysteresis ?? 1.5
+
+      if (isAbn) {
+        if (!existing) {
+          const analysis = buildExplainableAnalysis({
+            reading: rec, settings, durationSeconds: 0, startedAt: ts, peakTemperature: temp,
+          })
+          const newAnom = {
+            id: `sim_anom_${Date.now()}`,
+            assetId: settings.assetId,
+            deviceId: 'SANDBOX-SIM',
+            parameter: 'Temperature',
+            status: 'ACTIVE',
+            acknowledged: false,
+            startedAt: ts,
+            lastObservedAt: ts,
+            recoveredAt: null,
+            durationSeconds: 0,
+            readingsCount: 1,
+            severity: cls.state,
+            peakSeverity: cls.state,
+            currentTemperature: temp,
+            peakTemperature: temp,
+            baselineTemperature: cls.effectiveThresholds.baseline,
+            warningThreshold: cls.effectiveThresholds.warning,
+            abnormalThreshold: cls.effectiveThresholds.abnormal,
+            criticalThreshold: cls.effectiveThresholds.critical,
+            thresholdExceeded: cls.thresholdExceeded,
+            thresholdLabel: cls.thresholdLabel,
+            deviation: cls.deviation,
+            observedValue: `${temp} °C`,
+            deviationLabel: `${cls.deviation >= 0 ? '+' : ''}${cls.deviation.toFixed(1)} °C`,
+            explanation: cls.summary,
+            analysis,
+            dataSource: 'SIMULATED',
+          }
+          setSandboxEvents(ev => [{
+            id: `sim_evt_${Date.now()}`,
+            timestamp: ts,
+            type: 'ANOMALY_DETECTED',
+            severity: cls.state,
+            title: `[SANDBOX] Temperature ${cls.state}: ${temp}°C`,
+            detail: `${cls.thresholdLabel} exceeded.`,
+            dataSource: 'SIMULATED',
+          }, ...ev.slice(0, 99)])
+          setSandboxMaintenance(m => [{
+            id: `sim_mnt_${Date.now()}`,
+            anomalyId: newAnom.id,
+            assetId: settings.assetId,
+            createdAt: ts,
+            updatedAt: ts,
+            status: 'Pending',
+            priority: cls.state === 'CRITICAL' ? 'CRITICAL' : cls.state === 'ABNORMAL' ? 'HIGH' : 'MEDIUM',
+            title: `[SANDBOX] Inspect simulated overheating (${temp}°C ${cls.state})`,
+            summary: 'Simulated inspection task — does not affect real machine history.',
+            suggestedInspection: 'Inspect ventilation, load, and bearings.',
+            notes: '',
+            dataSource: 'SIMULATED',
+          }, ...m])
+          return [newAnom, ...prev]
+        } else {
+          const durationSeconds = Math.max(0, Math.round((new Date(ts).getTime() - new Date(existing.startedAt).getTime()) / 1000))
+          const peakTemperature = Math.max(existing.peakTemperature, temp)
+          const updated = {
+            ...existing,
+            lastObservedAt: ts,
+            durationSeconds,
+            readingsCount: (existing.readingsCount || 1) + 1,
+            currentTemperature: temp,
+            peakTemperature,
+            severity: cls.state,
+            peakSeverity: SEVERITY_RANK[cls.state] > SEVERITY_RANK[existing.peakSeverity] ? cls.state : existing.peakSeverity,
+            deviation: cls.deviation,
+            observedValue: `${temp} °C`,
+            deviationLabel: `${cls.deviation >= 0 ? '+' : ''}${cls.deviation.toFixed(1)} °C`,
+            thresholdExceeded: cls.thresholdExceeded,
+            thresholdLabel: cls.thresholdLabel,
+            explanation: cls.summary,
+            analysis: buildExplainableAnalysis({
+              reading: rec, settings, durationSeconds, startedAt: existing.startedAt, peakTemperature,
+            }),
+          }
+          const copy = [...prev]
+          copy[idx] = updated
+          return copy
         }
+      } else if (existing && temp <= cls.effectiveThresholds.warning - hysteresis) {
+        const durationSeconds = Math.max(0, Math.round((new Date(ts).getTime() - new Date(existing.startedAt).getTime()) / 1000))
+        const resolved = { ...existing, status: 'RESOLVED', recoveredAt: ts, recoveryTemperature: temp, durationSeconds }
+        setSandboxEvents(ev => [{
+          id: `sim_evt_rec_${Date.now()}`,
+          timestamp: ts,
+          type: 'RECOVERY',
+          severity: 'NORMAL',
+          title: `[SANDBOX] Recovered to ${temp}°C`,
+          detail: `Returned safely below threshold after ${durationSeconds}s.`,
+          dataSource: 'SIMULATED',
+        }, ...ev.slice(0, 99)])
+        const copy = [...prev]
+        copy[idx] = resolved
+        return copy
       }
-      return computeHealth(assetType, realReading)
-    }
-    if (!demoReading) return null
-    return computeHealth(assetType, demoReading)
-  }, [dataSource, realReading, demoReading, assetType])
+      return prev
+    })
 
-  const anomaly = useMemo(() => {
-    if (dataSource === 'live') {
-      if (!realReading) return { score: 0, status: 'NORMAL', checks: [], anomalies: [] }
-      return computeAnomaly(assetType, realReading)
-    }
-    if (!demoReading) return null
-    return computeAnomaly(assetType, demoReading)
-  }, [dataSource, realReading, demoReading, assetType])
+    return rec
+  }, [settings, sandboxIncludeVib, sandboxIncludeRpm, sandboxIncludeCurrent])
 
-  // Dynamic Condition Summary Stats
-  const conditionSummary = useMemo(() => {
-    const recs = activeRecords
-    if (!recs || recs.length === 0) {
-      return {
-        minTemp: realReading?.temperature ?? '—',
-        maxTemp: realReading?.temperature ?? '—',
-        avgTemp: realReading?.temperature ?? '—',
-        minRpm: realReading?.rpm ?? '—',
-        maxRpm: realReading?.rpm ?? '—',
-        avgRpm: realReading?.rpm ?? '—',
-        minVib: realReading?.vibration ?? '—',
-        maxVib: realReading?.vibration ?? '—',
-        avgVib: realReading?.vibration ?? '—',
-        totalCycles: realReading?.cycleCount || 0,
-        totalRuntime: 0,
-        totalRuntimeFormatted: '00:00:00',
-        anomaliesCount: realAnomalies.length,
-        warningsCount: 0,
-        maintenanceCount: 0,
-      }
-    }
+  // Record a sandbox reading every 1.5s while in Sandbox Mode
+  useEffect(() => {
+    if (dataSource !== 'sandbox') return
+    recordSandboxPoint(sandboxTemp, sandboxVib, sandboxRpm, sandboxCurrent)
+    const timer = setInterval(() => {
+      recordSandboxPoint(sandboxTemp, sandboxVib, sandboxRpm, sandboxCurrent)
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [dataSource, sandboxTemp, sandboxVib, sandboxRpm, sandboxCurrent, recordSandboxPoint])
 
-    const validTemps = recs.map(r => r.temperature).filter(v => v !== null && v !== undefined && !isNaN(v))
-    const validRpms = recs.map(r => r.rpm).filter(v => v !== null && v !== undefined && !isNaN(v))
-    const validVibs = recs.map(r => r.vibration).filter(v => v !== null && v !== undefined && !isNaN(v))
-    const validCycles = recs.map(r => r.cycleCount).filter(v => v !== null && v !== undefined && !isNaN(v))
-
-    const avg = arr => arr.length ? +(arr.reduce((s, x) => s + x, 0) / arr.length).toFixed(1) : '—'
-
-    return {
-      minTemp: validTemps.length ? Math.min(...validTemps) : '—',
-      maxTemp: validTemps.length ? Math.max(...validTemps) : '—',
-      avgTemp: avg(validTemps),
-
-      minRpm: validRpms.length ? Math.min(...validRpms) : '—',
-      maxRpm: validRpms.length ? Math.max(...validRpms) : '—',
-      avgRpm: validRpms.length ? Math.round(validRpms.reduce((s, x) => s + x, 0) / validRpms.length) : '—',
-
-      minVib: validVibs.length ? Math.min(...validVibs) : '—',
-      maxVib: validVibs.length ? Math.max(...validVibs) : '—',
-      avgVib: validVibs.length ? +(validVibs.reduce((s, x) => s + x, 0) / validVibs.length).toFixed(2) : '—',
-
-      totalCycles: validCycles.length ? Math.max(...validCycles) : (realReading?.cycleCount || 0),
-      totalRuntime: recs.length,
-      totalRuntimeFormatted: formatRuntime(recs.length),
-
-      anomaliesCount: dataSource === 'live' ? realAnomalies.length : 0,
-      warningsCount: recs.filter(r => r.operatingState === 'WARNING').length,
-      maintenanceCount: recs.filter(r => r.operatingState === 'MAINTENANCE REQUIRED').length,
-    }
-  }, [activeRecords, realReading, realAnomalies, dataSource])
-
-  // Get Historical Series for Charts
-  const getHistory = (paramKey, range = '24H') => {
-    if (dataSource === 'live') {
-      if (!realHistory || realHistory.length === 0) return []
-
-      let filtered = realHistory
-      const now = Date.now()
-      if (range === 'Live') filtered = realHistory.slice(-40)
-      else if (range === '1H') filtered = realHistory.filter(r => new Date(r.timestamp).getTime() >= now - 3600 * 1000)
-      else if (range === '6H') filtered = realHistory.filter(r => new Date(r.timestamp).getTime() >= now - 6 * 3600 * 1000)
-      else if (range === '24H') filtered = realHistory.filter(r => new Date(r.timestamp).getTime() >= now - 24 * 3600 * 1000)
-      else if (range === '7D') filtered = realHistory.filter(r => new Date(r.timestamp).getTime() >= now - 7 * 24 * 3600 * 1000)
-
-      return filtered.map(r => {
-        const val = r[paramKey] !== undefined ? r[paramKey] : null
-        return {
-          time: r.timestamp,
-          label: new Date(r.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-          value: val !== null ? val : 0,
+  // Gradual temperature ramp in Sandbox Mode
+  useEffect(() => {
+    if (!sandboxRamping || dataSource !== 'sandbox') return
+    const timer = setInterval(() => {
+      setSandboxTemp(prev => {
+        const next = +(prev + 1.5).toFixed(1)
+        if (next >= settings.temperature.critical + 8) {
+          setSandboxRamping(false)
+          return +(settings.temperature.critical + 8).toFixed(1)
         }
+        return next
       })
-    }
+    }, 1200)
+    return () => clearInterval(timer)
+  }, [sandboxRamping, dataSource, settings.temperature.critical])
 
-    // Demo Mode historical series
-    return generateHistory(assetTypeKey, paramKey, range, demoReading?.[paramKey], demoState)
-  }
+  const applySandboxPreset = useCallback((preset) => {
+    setSandboxRamping(false)
+    const th = settings.temperature
+    if (preset === 'normal') {
+      setSandboxTemp(th.baseline)
+      setSandboxVib(0.28)
+      setSandboxRpm(285)
+      setSandboxCurrent(3.8)
+    } else if (preset === 'warning') {
+      setSandboxTemp(+(th.warning + 2).toFixed(1))
+      setSandboxVib(0.34)
+      setSandboxRpm(272)
+      setSandboxCurrent(4.6)
+    } else if (preset === 'abnormal') {
+      setSandboxTemp(+(th.abnormal + 2).toFixed(1))
+      setSandboxVib(0.62)
+      setSandboxRpm(215)
+      setSandboxCurrent(6.5)
+    } else if (preset === 'critical') {
+      setSandboxTemp(+(th.critical + 4).toFixed(1))
+      setSandboxVib(0.94)
+      setSandboxRpm(148)
+      setSandboxCurrent(8.4)
+    }
+  }, [settings.temperature])
 
-  // Maintenance recommendations
-  const maintenance = useMemo(() => {
-    if (!health) return null
-    if (health.operatingState === 'OFFLINE') {
-      return {
-        title: 'HARDWARE OFFLINE',
-        priority: 'LOW',
-        reason: 'ESP32 telemetry is currently disconnected or offline.',
-        action: 'Power on ESP32 DevKit and verify Wi-Fi connection to MechSight server.',
-      }
+  const resetSandbox = useCallback(() => {
+    setSandboxRamping(false)
+    setSandboxTemp(settings.temperature.baseline)
+    setSandboxVib(0.28)
+    setSandboxRpm(285)
+    setSandboxCurrent(3.8)
+    setSandboxHistory([])
+    setSandboxAnomalies([])
+    setSandboxEvents([])
+    setSandboxMaintenance([])
+  }, [settings.temperature.baseline])
+
+  // --------------------------------------------------------------------------
+  // ACTIVE MODE PROJECTION (Strict separation between real & sandbox)
+  // --------------------------------------------------------------------------
+  const isSandbox = dataSource === 'sandbox'
+  const activeReading = isSandbox
+    ? (sandboxHistory[sandboxHistory.length - 1] || null)
+    : (hardwareStatus.isOnline ? realReading : realReading)
+  const activeHistory = isSandbox ? sandboxHistory : realHistory
+  const activeAnomalies = isSandbox ? sandboxAnomalies : realAnomalies
+  const activeEvents = isSandbox ? sandboxEvents : realEvents
+  const activeMaintenance = isSandbox ? sandboxMaintenance : realMaintenance
+  const activeAnomaly = useMemo(
+    () => activeAnomalies.find(a => a.status === 'ACTIVE') || null,
+    [activeAnomalies]
+  )
+
+  const tempClassification = useMemo(() => {
+    if (!activeReading || !isValidTemperature(activeReading.temperature)) {
+      return classifyTemperature(null, settings.temperature, settings.sensitivity)
     }
-    if (health.operatingState === 'MAINTENANCE REQUIRED') {
-      return {
-        title: 'IMMEDIATE INSPECTION REQUIRED',
-        priority: 'HIGH',
-        reason: `${health.abnormalParameters.join(', ') || 'Physical parameter'} exceeded critical safety limit.`,
-        action: 'Safely halt motor. Inspect DS18B20 thermal contact, bearing friction, and optical IR disk.',
-      }
-    }
-    if (health.operatingState === 'WARNING') {
-      return {
-        title: 'ROUTINE INSPECTION RECOMMENDED',
-        priority: 'MEDIUM',
-        reason: `${health.primaryFactor?.label || 'Temperature'} has risen above standard operating baseline.`,
-        action: 'Verify ventilation, check motor current load, and verify shaft free rotation.',
-      }
-    }
+    return classifyTemperature(activeReading.temperature, settings.temperature, settings.sensitivity)
+  }, [activeReading, settings.temperature, settings.sensitivity])
+
+  const currentAnalysis = useMemo(() => {
+    if (!activeReading || !isValidTemperature(activeReading.temperature)) return null
+    return buildExplainableAnalysis({
+      reading: activeReading,
+      settings,
+      trendRateCPerMin: activeReading.trendRateCPerMin ?? null,
+      durationSeconds: activeAnomaly?.durationSeconds ?? 0,
+      startedAt: activeAnomaly?.startedAt ?? activeReading.timestamp,
+      peakTemperature: activeAnomaly?.peakTemperature ?? activeReading.temperature,
+    })
+  }, [activeReading, settings, activeAnomaly])
+
+  const analyticsSummary = useMemo(() => {
+    const temps = activeHistory.map(r => r.temperature).filter(isValidTemperature)
+    const abnormalReadings = activeHistory.filter(r => ['WARNING', 'ABNORMAL', 'CRITICAL'].includes(r.anomalyStatus)).length
+    const activeSessions = isSandbox ? [] : realSessions
     return {
-      title: 'OPTIMAL OPERATION',
-      priority: 'LOW',
-      reason: 'Physical DS18B20 and IR sensor telemetry are operating within normal baseline.',
-      action: 'Continuous AIoT condition recording active. No maintenance action required.',
+      minTemp: temps.length ? Math.min(...temps) : null,
+      maxTemp: temps.length ? Math.max(...temps) : null,
+      avgTemp: temps.length ? +(temps.reduce((a, b) => a + b, 0) / temps.length).toFixed(1) : null,
+      totalReadings: activeHistory.length,
+      anomaliesCount: activeAnomalies.length,
+      activeAnomaliesCount: activeAnomalies.filter(a => a.status === 'ACTIVE').length,
+      abnormalReadings,
+      sessionsCount: activeSessions.length,
     }
-  }, [health])
+  }, [activeHistory, activeAnomalies, realSessions, isSandbox])
 
-  // Real Alerts
-  const alerts = useMemo(() => {
-    const list = []
-    if (dataSource === 'live') {
-      if (!hardwareStatus.isOnline) {
-        list.push({ id: 'alt_off', level: 'MEDIUM', text: 'ESP32 Hardware Disconnected / Offline', minsAgo: hardwareStatus.secondsAgo ? Math.round(hardwareStatus.secondsAgo / 60) : 0 })
-      } else {
-        list.push({ id: 'alt_on', level: 'RESOLVED', text: 'ESP32 Hardware Streaming Live Telemetry', minsAgo: 0 })
-      }
-      realAnomalies.slice(0, 4).forEach(anom => {
-        list.push({
-          id: anom.id,
-          level: anom.severity === 'CRITICAL' ? 'CRITICAL' : 'MEDIUM',
-          text: `${anom.parameter}: ${anom.observedValue} (${anom.deviation})`,
-          minsAgo: Math.max(1, Math.round((Date.now() - new Date(anom.timestamp).getTime()) / 60000)),
-        })
-      })
+  // Actions
+  const acknowledgeAnomaly = useCallback(async (id) => {
+    if (isSandbox) {
+      setSandboxAnomalies(prev => prev.map(a => a.id === id ? { ...a, acknowledged: true, acknowledgedAt: new Date().toISOString() } : a))
     } else {
-      list.push({ id: 'alt_demo', level: 'LOW', text: 'Demonstration simulation scenario active', minsAgo: 1 })
+      const res = await acknowledgeHardwareAnomaly(id)
+      if (res?.anomaly) setRealAnomalies(prev => prev.map(a => a.id === id ? res.anomaly : a))
     }
-    return list
-  }, [dataSource, hardwareStatus, realAnomalies])
+  }, [isSandbox])
 
-  // Actions: CSV Export
-  const exportCSV = () => {
-    if (dataSource === 'live') {
-      window.open(`/api/sensors/export?assetId=${encodeURIComponent(assetId)}`, '_blank')
+  const resolveAnomaly = useCallback(async (id) => {
+    if (isSandbox) {
+      setSandboxAnomalies(prev => prev.map(a => a.id === id ? { ...a, status: 'RESOLVED', recoveredAt: new Date().toISOString() } : a))
     } else {
-      storageService.downloadCSV(assetId, activeRecords)
+      const res = await resolveHardwareAnomaly(id)
+      if (res?.anomaly) setRealAnomalies(prev => prev.map(a => a.id === id ? res.anomaly : a))
     }
-  }
+  }, [isSandbox])
 
-  // Actions: Clear Database
-  const clearAllHistory = async () => {
-    if (dataSource === 'live') {
-      await fetch('/api/sensors/clear', { method: 'POST' })
-      setRealHistory([])
-      setRealSessions([])
-      setRealAnomalies([])
-      setRealReading(null)
+  const setMaintenanceStatus = useCallback(async (id, status, notes) => {
+    if (isSandbox) {
+      setSandboxMaintenance(prev => prev.map(m => m.id === id ? { ...m, status, notes: notes ?? m.notes, updatedAt: new Date().toISOString() } : m))
     } else {
-      storageService.clearHistory(assetId)
+      const res = await updateMaintenanceItem(id, { status, notes })
+      if (res?.item) setRealMaintenance(prev => prev.map(m => m.id === id ? res.item : m))
     }
-  }
+  }, [isSandbox])
+
+  const addMaintenanceTask = useCallback(async (payload) => {
+    if (isSandbox) {
+      setSandboxMaintenance(prev => [{
+        id: `sim_mnt_${Date.now()}`,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        status: 'Pending',
+        priority: payload.priority || 'MEDIUM',
+        title: `[SANDBOX] ${payload.title}`,
+        summary: payload.summary || '',
+        suggestedInspection: payload.suggestedInspection || 'Perform inspection.',
+        notes: '',
+        dataSource: 'SIMULATED',
+      }, ...prev])
+    } else {
+      const res = await createMaintenanceItem(payload)
+      if (res?.item) setRealMaintenance(prev => [res.item, ...prev])
+    }
+  }, [isSandbox])
+
+  const updateSettings = useCallback(async (next) => {
+    const res = await apiSaveSettings(next)
+    if (res.ok && res.data?.settings) {
+      setSettings(res.data.settings)
+      return { ok: true }
+    }
+    return { ok: false, errors: res.data?.errors || ['Failed to save settings'] }
+  }, [])
+
+  const exportCSV = useCallback(() => {
+    if (!isSandbox) {
+      window.open('/api/sensors/export', '_blank')
+      return
+    }
+    const headers = ['Timestamp', 'Asset ID', 'Temperature (°C)', 'Vibration (g)', 'RPM', 'State', 'Data Source']
+    const rows = sandboxHistory.map(r => [
+      `"${r.timestamp}"`, `"${r.assetId}"`, r.temperature ?? '', r.vibration ?? '', r.rpm ?? '', `"${r.anomalyStatus}"`, '"SIMULATED"',
+    ])
+    const csv = [headers.join(','), ...rows.map(row => row.join(','))].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `MechSight_SANDBOX_${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+  }, [isSandbox, sandboxHistory])
+
+  const clearRealHistory = useCallback(async () => {
+    await fetch('/api/sensors/clear', { method: 'POST' })
+    setRealReading(null)
+    setRealHistory([])
+    setRealSessions([])
+    setRealAnomalies([])
+    setRealEvents([])
+    setRealMaintenance([])
+  }, [])
 
   const value = {
-    assetId, setAssetId,
-    asset,
-    assetTypeKey, assetType,
-    dataSource, setDataSource,
-    demoState, setDemoState,
-    esp32Endpoint, setEsp32Endpoint,
+    // Mode
+    dataSource, setDataSource, isSandbox,
+    // Settings & network
+    settings, updateSettings, localIps,
+    // Active data (strictly isolated by mode)
     reading: activeReading,
     realReading,
-    records: activeRecords,
-    sessions: dataSource === 'live' ? realSessions : storageService.getSessions(assetId),
-    activeSession: dataSource === 'live' ? (realSessions.find(s => s.status === 'ACTIVE') || realSessions[0] || null) : null,
-    anomalies: dataSource === 'live' ? realAnomalies : [],
-    events: dataSource === 'live' ? realHistory.slice(-20).reverse() : [],
-    alerts,
+    history: activeHistory,
+    sessions: isSandbox ? [] : realSessions,
+    anomalies: activeAnomalies,
+    activeAnomaly,
+    events: activeEvents,
+    maintenance: activeMaintenance,
+    analyticsSummary,
+    tempClassification,
+    currentAnalysis,
+    // Hardware connection status
     hardwareStatus,
+    sensorStatus,
     diagnostics,
-    conditionSummary,
-    health,
-    anomaly,
-    anomalyText: anomaly ? anomalyNarrative(anomaly) : '',
-    primaryFactorText: health ? primaryFactorNarrative(health.primaryFactor, assetType.label) : '',
-    statusMeta: health ? statusMeta(health.operatingState) : statusMeta('NORMAL'),
-    maintenance,
-    getHistory,
+    // Notifications
+    notifications,
+    unreadCount: notifications.filter(n => !n.read).length,
+    markAllNotificationsRead,
+    // Actions
+    acknowledgeAnomaly,
+    resolveAnomaly,
+    setMaintenanceStatus,
+    addMaintenanceTask,
     exportCSV,
-    clearAllHistory,
-    assets: ASSETS,
-    assetTypes: ASSET_TYPES,
+    clearRealHistory,
+    refreshRealData,
+    // Sandbox controls
+    sandboxTemp, setSandboxTemp,
+    sandboxVib, setSandboxVib,
+    sandboxRpm, setSandboxRpm,
+    sandboxCurrent, setSandboxCurrent,
+    sandboxIncludeVib, setSandboxIncludeVib,
+    sandboxIncludeRpm, setSandboxIncludeRpm,
+    sandboxIncludeCurrent, setSandboxIncludeCurrent,
+    sandboxRamping, setSandboxRamping,
+    applySandboxPreset,
+    resetSandbox,
   }
 
   return <DataContext.Provider value={value}>{children}</DataContext.Provider>

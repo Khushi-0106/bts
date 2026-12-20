@@ -1,214 +1,183 @@
 // ============================================================================
-// sensorService.js — Hardware Telemetry Pipeline & SSE Stream Service
-// ============================================================================
-// Talks directly to the MechSight backend API (/api/sensors/latest, /api/sensors/stream)
-// and handles real hardware packet ingestion & offline detection.
+// sensorService.js — Real Hardware Telemetry & SSE Client Service
 // ============================================================================
 
-import { nextReading, initialReading } from '../data/simulatedData.js'
-
-export const REFRESH_INTERVAL_MS = 1000
-
-// In-Memory cache for latest received real hardware packet
-let latestHardwareReading = null
-let lastHardwareTimestamp = 0
-
-/**
- * Connects to Server-Sent Events stream (/api/sensors/stream) for zero-latency live updates
- */
-export function initHardwareSSE(onReadingUpdate, onStatusChange) {
-  let eventSource = null
-
+export async function fetchLatestHardwareReading(assetId) {
   try {
-    eventSource = new EventSource('/api/sensors/stream')
-
-    eventSource.addEventListener('reading', (event) => {
-      try {
-        const data = JSON.parse(event.data)
-        latestHardwareReading = data
-        lastHardwareTimestamp = Date.now()
-        if (onReadingUpdate) onReadingUpdate(data)
-        if (onStatusChange) onStatusChange({ isOnline: true, lastReceivedAgo: 0 })
-      } catch (e) {
-        console.error('[SSE] Failed to parse reading event:', e)
-      }
-    })
-
-    eventSource.addEventListener('connected', () => {
-      console.log('[SSE] Stream connected to MechSight backend.')
-    })
-
-    eventSource.onerror = () => {
-      // Backend temporarily offline
-      if (onStatusChange) onStatusChange({ isOnline: false })
-    }
-  } catch (err) {
-    console.warn('[SSE] EventSource unavailable:', err)
-  }
-
-  return () => {
-    if (eventSource) {
-      eventSource.close()
-    }
-  }
-}
-
-/**
- * Fetches the latest real hardware reading directly from the backend
- */
-export async function fetchLatestHardwareReading(assetId = 'MOTOR-001') {
-  try {
-    const res = await fetch(`/api/sensors/latest?assetId=${encodeURIComponent(assetId)}`)
-    if (res.ok) {
-      const data = await res.json()
-      if (data.latest) {
-        latestHardwareReading = data.latest
-        lastHardwareTimestamp = Date.now() - (data.secondsAgo * 1000 || 0)
-      }
-      return data
-    }
-  } catch (e) {
-    // Backend offline or unreachable
-  }
+    const q = assetId ? `?assetId=${encodeURIComponent(assetId)}` : ''
+    const res = await fetch(`/api/sensors/latest${q}`)
+    if (res.ok) return await res.json()
+  } catch { /* backend offline */ }
   return {
-    latest: latestHardwareReading,
+    latest: null,
     isOnline: false,
-    secondsAgo: latestHardwareReading ? Math.round((Date.now() - lastHardwareTimestamp) / 1000) : null,
-    statusText: '🔴 HARDWARE OFFLINE',
+    connectionState: 'OFFLINE',
+    secondsAgo: null,
+    statusText: 'HARDWARE NOT CONNECTED',
     totalRecords: 0,
+    activeAnomaly: null,
+    sensorStatus: {
+      ds18b20: 'NO_DATA',
+      irSensor: 'NO_DATA',
+      mpu6050: 'NOT_CONNECTED',
+      currentSensor: 'UNAVAILABLE',
+      voltageSensor: 'UNAVAILABLE',
+    },
   }
 }
 
-/**
- * Fetches real historical records from the backend database
- */
-export async function fetchHardwareHistory(assetId = 'MOTOR-001', range = 'all') {
+export async function fetchHardwareHistory(assetId, range = 'all') {
   try {
-    const res = await fetch(`/api/sensors/history?assetId=${encodeURIComponent(assetId)}&range=${encodeURIComponent(range)}`)
-    if (res.ok) {
-      const data = await res.json()
-      return data.records || []
-    }
-  } catch (e) {
-    console.warn('[API] Could not fetch real history:', e)
-  }
-  return []
+    const params = new URLSearchParams()
+    if (assetId) params.set('assetId', assetId)
+    if (range) params.set('range', range)
+    const res = await fetch(`/api/sensors/history?${params.toString()}`)
+    if (res.ok) return await res.json()
+  } catch { /* ignore */ }
+  return { count: 0, range, analytics: {}, records: [] }
 }
 
-/**
- * Fetches real sessions from backend database
- */
-export async function fetchHardwareSessions(assetId = 'MOTOR-001') {
+export async function fetchHardwareSessions(assetId) {
   try {
-    const res = await fetch(`/api/sensors/sessions?assetId=${encodeURIComponent(assetId)}`)
+    const q = assetId ? `?assetId=${encodeURIComponent(assetId)}` : ''
+    const res = await fetch(`/api/sensors/sessions${q}`)
     if (res.ok) {
       const data = await res.json()
       return data.sessions || []
     }
-  } catch (e) {
-    console.warn('[API] Could not fetch real sessions:', e)
-  }
+  } catch { /* ignore */ }
   return []
 }
 
-/**
- * Fetches real anomalies from backend database
- */
-export async function fetchHardwareAnomalies(assetId = 'MOTOR-001') {
+export async function fetchHardwareAnomalies(assetId) {
   try {
-    const res = await fetch(`/api/anomalies?assetId=${encodeURIComponent(assetId)}`)
+    const q = assetId ? `?assetId=${encodeURIComponent(assetId)}` : ''
+    const res = await fetch(`/api/anomalies${q}`)
     if (res.ok) {
       const data = await res.json()
       return data.anomalies || []
     }
-  } catch (e) {
-    console.warn('[API] Could not fetch real anomalies:', e)
-  }
+  } catch { /* ignore */ }
   return []
 }
 
-/**
- * Fetches device diagnostics
- */
+export async function acknowledgeHardwareAnomaly(id) {
+  const res = await fetch(`/api/anomalies/${encodeURIComponent(id)}/acknowledge`, { method: 'PATCH' })
+  return res.ok ? await res.json() : null
+}
+
+export async function resolveHardwareAnomaly(id) {
+  const res = await fetch(`/api/anomalies/${encodeURIComponent(id)}/resolve`, { method: 'PATCH' })
+  return res.ok ? await res.json() : null
+}
+
+export async function fetchHardwareEvents(assetId) {
+  try {
+    const q = assetId ? `?assetId=${encodeURIComponent(assetId)}` : ''
+    const res = await fetch(`/api/events${q}`)
+    if (res.ok) {
+      const data = await res.json()
+      return data.events || []
+    }
+  } catch { /* ignore */ }
+  return []
+}
+
+export async function fetchMaintenanceItems(assetId) {
+  try {
+    const q = assetId ? `?assetId=${encodeURIComponent(assetId)}` : ''
+    const res = await fetch(`/api/maintenance${q}`)
+    if (res.ok) {
+      const data = await res.json()
+      return data.items || []
+    }
+  } catch { /* ignore */ }
+  return []
+}
+
+export async function updateMaintenanceItem(id, payload) {
+  const res = await fetch(`/api/maintenance/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  return res.ok ? await res.json() : null
+}
+
+export async function createMaintenanceItem(payload) {
+  const res = await fetch('/api/maintenance', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  return res.ok ? await res.json() : null
+}
+
+export async function fetchSettings() {
+  try {
+    const res = await fetch('/api/settings')
+    if (res.ok) return await res.json()
+  } catch { /* ignore */ }
+  return null
+}
+
+export async function saveSettings(payload) {
+  const res = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const data = await res.json().catch(() => ({}))
+  return { ok: res.ok, data }
+}
+
 export async function fetchDeviceDiagnostics() {
   try {
     const res = await fetch('/api/device/status')
-    if (res.ok) {
-      return await res.json()
-    }
-  } catch (e) {
-    // offline
-  }
+    if (res.ok) return await res.json()
+  } catch { /* ignore */ }
   return null
 }
 
 /**
- * Starts continuous telemetry polling / stream
+ * Opens an SSE connection to /api/sensors/stream for zero-latency live push.
  */
-export function startReadingStream({
-  assetTypeKey,
-  demoState,
-  source = 'live',
-  onReading,
-  onDeviceStatus,
-}) {
-  let prev = initialReading(assetTypeKey, demoState)
+export function connectHardwareStream(handlers = {}) {
+  let es = null
+  try {
+    es = new EventSource('/api/sensors/stream')
 
-  if (source === 'demo') {
-    onReading(prev)
-    const interval = setInterval(() => {
-      prev = nextReading(assetTypeKey, demoState, prev)
-      onReading(prev)
-    }, REFRESH_INTERVAL_MS)
-    return () => clearInterval(interval)
+    es.addEventListener('reading', (e) => {
+      try { handlers.onReading?.(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    es.addEventListener('device_status', (e) => {
+      try { handlers.onDeviceStatus?.(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    es.addEventListener('anomaly', (e) => {
+      try { handlers.onAnomaly?.(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    es.addEventListener('anomaly_updated', (e) => {
+      try { handlers.onAnomalyUpdated?.(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    es.addEventListener('recovery', (e) => {
+      try { handlers.onRecovery?.(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    es.addEventListener('timeline_event', (e) => {
+      try { handlers.onEvent?.(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    es.addEventListener('settings', (e) => {
+      try { handlers.onSettings?.(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    es.addEventListener('cleared', () => {
+      handlers.onCleared?.()
+    })
+    es.onerror = () => {
+      handlers.onError?.()
+    }
+  } catch {
+    handlers.onError?.()
   }
-
-  // REAL HARDWARE MODE
-  // 1. Initial fetch from API
-  fetchLatestHardwareReading().then(res => {
-    if (res.latest) {
-      onReading(res.latest)
-    }
-    if (onDeviceStatus) {
-      onDeviceStatus({
-        isOnline: res.isOnline,
-        secondsAgo: res.secondsAgo,
-        statusText: res.statusText,
-      })
-    }
-  })
-
-  // 2. Continuous fallback polling and status check every 1s
-  const interval = setInterval(async () => {
-    const res = await fetchLatestHardwareReading()
-    if (res.latest) {
-      onReading(res.latest)
-    }
-    if (onDeviceStatus) {
-      onDeviceStatus({
-        isOnline: res.isOnline,
-        secondsAgo: res.secondsAgo,
-        statusText: res.statusText,
-      })
-    }
-  }, REFRESH_INTERVAL_MS)
-
-  // 3. SSE Stream setup
-  const closeSSE = initHardwareSSE(
-    (reading) => onReading(reading),
-    (status) => {
-      if (onDeviceStatus) {
-        onDeviceStatus({
-          isOnline: status.isOnline,
-          secondsAgo: status.lastReceivedAgo || 0,
-          statusText: status.isOnline ? '🟢 REAL HARDWARE CONNECTED' : '🔴 HARDWARE OFFLINE',
-        })
-      }
-    }
-  )
-
   return () => {
-    clearInterval(interval)
-    closeSSE()
+    if (es) es.close()
   }
 }
